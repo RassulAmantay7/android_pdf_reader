@@ -30,7 +30,7 @@ object PhotoPrep {
     const val MAX_SIDE = 2048
     const val JPEG_QUALITY = 85
 
-    /** Целевой размер: длинная сторона ≤ maxSide, пропорции сохраняются (FR-52 п. 3). */
+    /** Целевой размер: длинная сторона ≤ maxSide, пропорции сохраняются (FR-52 п. 3) — расчёт в :core. */
     fun fitLongSide(w: Int, h: Int, maxSide: Int = MAX_SIDE): Pair<Int, Int> =
         com.rassul.pdfreader.core.geometry.ImageGeometry.fitLongSide(w, h, maxSide)
 

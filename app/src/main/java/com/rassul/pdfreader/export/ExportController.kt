@@ -71,6 +71,7 @@ internal class ExportController(private val a: ReaderActivity) {
     private val prefs by lazy { a.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
     private var cancel: AtomicBoolean? = null
     private var pendingFlat: File? = null
+    @Volatile private var flatNote = ""
     val busy: Boolean get() = cancel != null
 
     fun shutdown() { cancel?.set(true); exec.shutdownNow() }
@@ -194,14 +195,26 @@ internal class ExportController(private val a: ReaderActivity) {
         ))
     }
 
-    /** Сплющенный PDF во временный файл (FR-62; результат ядра — уже чистая перезапись). */
-    private fun buildFlat(d: PdfDoc, st: SaveController.State, dst: File) {
+    /**
+     * Сплющенный PDF во временный файл (FR-62; результат ядра — уже чистая перезапись).
+     * Возвращает пояснение для итогового сообщения (FR-62в/е) или "".
+     */
+    private fun buildFlat(d: PdfDoc, st: SaveController.State, dst: File): String {
         val tmp = buildCurrent(d, st)
         try {
             if (tmp.length() > Runtime.getRuntime().maxMemory() / 3) throw TooLargeException()
-            val flat = PdfFlattener.flatten(tmp.readBytes())
-            FileOutputStream(dst).use { it.write(flat) }
+            val rep = PdfFlattener.flattenWithReport(tmp.readBytes())
+            FileOutputStream(dst).use { it.write(rep.bytes) }
+            val notes = ArrayList<String>()
+            if (rep.keptNoAp > 0) notes += "${rep.keptNoAp} ${marks(rep.keptNoAp)} оставлены как пометки: у них нет готового вида."
+            if (rep.formKept) notes += "Поля формы оставлены редактируемыми."
+            return notes.joinToString(" ")
         } finally { tmp.delete() }
+    }
+
+    private fun marks(n: Int): String {
+        val m10 = n % 10; val m100 = n % 100
+        return when { m10 == 1 && m100 != 11 -> "пометка"; m10 in 2..4 && m100 !in 12..14 -> "пометки"; else -> "пометок" }
     }
 
     private fun flatten(d: PdfDoc, share: Boolean) {
@@ -211,15 +224,15 @@ internal class ExportController(private val a: ReaderActivity) {
             if (share) {
                 val dir = FilesProvider.newShareDir(a)
                 val out = File(dir, name)
-                try { buildFlat(d, st, out) } catch (e: Throwable) { out.delete(); dir.delete(); throw e }
+                val note = try { buildFlat(d, st, out) } catch (e: Throwable) { out.delete(); dir.delete(); throw e }
                 if (c.get()) { out.delete(); dir.delete(); return@run }
                 val uri = FilesProvider.uriFor(a, out)
-                a.bg.ui { startShare(listOf(uri), "application/pdf", "Поделиться сплющенным PDF") }
+                a.bg.ui { if (note.isNotEmpty()) Ui.toast(a, note); startShare(listOf(uri), "application/pdf", "Поделиться сплющенным PDF") }
             } else {
                 val out = File(a.cacheDir, "flat-${System.nanoTime()}.pdf")
-                try { buildFlat(d, st, out) } catch (e: Throwable) { out.delete(); throw e }
+                val note = try { buildFlat(d, st, out) } catch (e: Throwable) { out.delete(); throw e }
                 if (c.get()) { out.delete(); return@run }
-                a.bg.ui { launchCreateFlat(out, name) }
+                a.bg.ui { flatNote = note; launchCreateFlat(out, name) }
             }
         }
     }
@@ -241,7 +254,8 @@ internal class ExportController(private val a: ReaderActivity) {
         run("Сохраняем копию…") { _, _ ->
             try {
                 FileIo.writeFileToUri(a.applicationContext, f, target)
-                a.bg.ui { Ui.toast(a, "Сплющенная копия сохранена") }
+                val note = flatNote; flatNote = ""
+                a.bg.ui { Ui.toast(a, if (note.isEmpty()) "Сплющенная копия сохранена" else "Сплющенная копия сохранена. $note") }
             } finally { f.delete() }
         }
     }
