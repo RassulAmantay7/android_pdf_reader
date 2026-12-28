@@ -775,7 +775,8 @@ class PdfReaderView(context: Context) : View(context) {
         val sel = selectedImage
         if (h != null && sel != null) {
             startPhotoGesture(sel, sx, sy)
-            if (h.first == PhotoPart.CORNER) { dragMode = Drag.PHOTO_CORNER; photoCornerX0 = h.second; photoCornerY0 = h.third }
+            // Аудит v1.1 В1: отсчёт жеста — от точки касания (а не от самого маркера), иначе первый шаг даёт скачок.
+            if (h.first == PhotoPart.CORNER) { dragMode = Drag.PHOTO_CORNER; photoCornerX0 = photoPageX0; photoCornerY0 = photoPageY0 }
             else dragMode = Drag.PHOTO_ROTATE
             return true
         }
@@ -800,8 +801,8 @@ class PdfReaderView(context: Context) : View(context) {
     private fun photoSecondFinger(e: MotionEvent) {
         val a = liveImage ?: return
         if (e.pointerCount < 2) return
-        photoStart = a // новый отсчёт масштаба — от текущего вида
-        photoRawAngle = a.rotationDeg
+        // новый отсчёт масштаба — от текущего вида; «сырой» угол сохраняем (аудит З2: не терять до 5° прилипания)
+        photoStart = a.copy(rotationDeg = photoRawAngle)
         photoD0 = hypot(e.getX(1) - e.getX(0), e.getY(1) - e.getY(0))
         photoPrevPhi = ImageGeometry.fingerAngle(PtPoint(e.getX(0), e.getY(0)), PtPoint(e.getX(1), e.getY(1)))
         photoMidX0 = (e.getX(0) + e.getX(1)) / 2f; photoMidY0 = (e.getY(0) + e.getY(1)) / 2f
@@ -827,7 +828,10 @@ class PdfReaderView(context: Context) : View(context) {
             }
             Drag.PHOTO_ROTATE -> {
                 val p = toPagePt(page, e.x, e.y) ?: return
-                photoRawAngle = ImageGeometry.handleRotation(st.centerX, st.centerY, p)
+                // В1: θ = θ0 + Δφ (приращение угла пальца относительно центра), без скачка в начале жеста.
+                val phi0 = ImageGeometry.handleRotation(st.centerX, st.centerY, PtPoint(photoPageX0, photoPageY0))
+                val phi = ImageGeometry.handleRotation(st.centerX, st.centerY, p)
+                photoRawAngle = st.rotationDeg + ImageGeometry.rotationDelta(phi0, phi)
                 st.copy(rotationDeg = ImageGeometry.snapRotation(photoRawAngle))
             }
             Drag.PHOTO_TWO -> {
