@@ -83,6 +83,7 @@ internal class OverlayPainter {
                 fillPaint.blendMode = null
             }
             is NoteAnnotation -> drawNoteIcon(c, a.at.x, a.at.y, noteSizePt, a.color)
+            is com.rassul.pdfreader.core.annot.ImageAnnotation -> Unit // v1.1: агент APP
         }
     }
 

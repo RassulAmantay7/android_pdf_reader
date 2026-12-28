@@ -1,5 +1,7 @@
 package com.rassul.pdfreader.core.pdf
 
+import com.rassul.pdfreader.core.annot.ImageAnnotation
+
 import com.rassul.pdfreader.core.annot.Annotation
 import com.rassul.pdfreader.core.annot.Argb
 import com.rassul.pdfreader.core.annot.HighlightAnnotation
@@ -97,6 +99,7 @@ internal object AnnotationWriterImpl {
             is InkAnnotation -> ink(a, g, page)
             is HighlightAnnotation -> highlight(a, g, page)
             is NoteAnnotation -> note(a, g, page)
+            is ImageAnnotation -> TODO("CORE v1.1: /Stamp")
         }
 
         /** Общие ключи (§12.5.2 таблица 164, §12.5.6.2 таблица 170). */

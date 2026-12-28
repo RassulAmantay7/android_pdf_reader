@@ -35,3 +35,50 @@ object PdfAnnotationWriter {
     @Throws(PdfFormatException::class)
     fun append(pdf: ByteArray, annotations: List<Annotation>): ByteArray = AnnotationWriterImpl.append(pdf, annotations)
 }
+
+/* ------------------------------------------------------------------ v1.1 (КОНТРАКТ, реализация — агент CORE) */
+
+object PdfOwnAnnotations {
+    /**
+     * Прочитать НАШИ аннотации (/NM с префиксом AnnotNames.PREFIX) обратно в модель — Ink, Highlight,
+     * Text и Stamp-фото (ImageAnnotation с EmbeddedImage: jpeg для /DCTDecode, rgb(+alpha) для Flate,
+     * sourceObj = номер объекта изображения). Чужие аннотации не возвращаются. Битые — пропускаются.
+     */
+    @Throws(PdfFormatException::class)
+    fun read(pdf: ByteArray): List<Annotation> = TODO("CORE")
+
+    /**
+     * Инкрементальное обновление: убрать наши аннотации из /Annots всех страниц (для показа:
+     * PdfRenderer рисует «чистую» страницу, а пометки сеанса рисует наш слой поверх и их можно править).
+     * Если наших нет — вернуть исходный массив как есть.
+     */
+    @Throws(PdfFormatException::class)
+    fun strip(pdf: ByteArray): ByteArray = TODO("CORE")
+}
+
+object PdfAnnotationSync {
+    /**
+     * Инкрементальное обновление, после которого НАШИ аннотации файла = ровно [annotations]
+     * (FR-43/45/56): неизменённые (тот же nm и равное содержимое) остаются как есть, изменённые —
+     * переписываются (объект изображения переиспользуется по EmbeddedImage.sourceObj), удалённые —
+     * убираются из /Annots, новые — добавляются. Чужие аннотации не трогаются.
+     * Если менять нечего — вернуть исходный массив как есть (без новой ревизии).
+     */
+    @Throws(PdfFormatException::class)
+    fun sync(pdf: ByteArray, annotations: List<Annotation>): ByteArray = TODO("CORE")
+}
+
+object PdfFlattener {
+    /**
+     * «Сплющенный» PDF (FR-62): пометки с /AP (кроме /Text, /Link, /Popup и форм без готового вида)
+     * переносятся в содержимое страниц; результат — чистая перезапись (FR-63).
+     */
+    @Throws(PdfFormatException::class)
+    fun flatten(pdf: ByteArray): ByteArray = TODO("CORE")
+}
+
+object PdfRewriter {
+    /** Чистая перезапись (FR-63): только достижимые объекты последней ревизии, одна таблица xref, без истории. */
+    @Throws(PdfFormatException::class)
+    fun clean(pdf: ByteArray): ByteArray = TODO("CORE")
+}

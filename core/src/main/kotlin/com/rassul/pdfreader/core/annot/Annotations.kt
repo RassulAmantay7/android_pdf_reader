@@ -28,6 +28,19 @@ typealias Argb = Int
 sealed class Annotation {
     abstract val pageIndex: Int
     abstract val bounds: PtRect
+    /**
+     * Уникальное имя (/NM в PDF, v1.1 FR-45/FR-56). Наши пометки имеют префикс [AnnotNames.PREFIX];
+     * по нему писатель находит и заменяет/удаляет ранее записанные версии, а читатель — загружает их обратно.
+     */
+    abstract val nm: String
+}
+
+/** Генератор имён /NM для пометок приложения (v1.1). */
+object AnnotNames {
+    const val PREFIX = "rpr-"
+    private val rnd = java.security.SecureRandom()
+    fun next(): String = PREFIX + java.lang.Long.toHexString(System.currentTimeMillis()) + "-" + java.lang.Long.toHexString(rnd.nextLong() ushr 1)
+    fun isOwn(nm: String?): Boolean = nm != null && nm.startsWith(PREFIX)
 }
 
 /** Рисунок пером или маркером «от руки». Записывается как /Ink. */
@@ -39,6 +52,7 @@ data class InkAnnotation(
     val widthPt: Float,
     /** Непрозрачность 0..1 (маркер ≈ 0.35). */
     val opacity: Float = 1f,
+    override val nm: String = AnnotNames.next(),
 ) : Annotation() {
     override val bounds: PtRect = run {
         var l = Float.MAX_VALUE; var t = Float.MAX_VALUE; var r = -Float.MAX_VALUE; var b = -Float.MAX_VALUE
@@ -54,6 +68,7 @@ data class HighlightAnnotation(
     val color: Argb,
     /** Выделенный текст (для /Contents), может быть пустым. */
     val text: String = "",
+    override val nm: String = AnnotNames.next(),
 ) : Annotation() {
     override val bounds: PtRect = rects.reduceOrNull { a, b -> a.union(b) } ?: PtRect(0f, 0f, 0f, 0f)
 }
@@ -65,9 +80,52 @@ data class NoteAnnotation(
     val at: PtPoint,
     val text: String,
     val color: Argb,
+    override val nm: String = AnnotNames.next(),
 ) : Annotation() {
     override val bounds: PtRect = PtRect(at.x, at.y, at.x + ICON_SIZE_PT, at.y + ICON_SIZE_PT)
     companion object { const val ICON_SIZE_PT = 20f }
+}
+
+/**
+ * Растровое изображение для вставки в PDF (v1.1 FR-51…FR-57). Ровно одно из [jpeg] / [rgb] не null.
+ * jpeg — готовый JPEG (пишется как есть, /DCTDecode); rgb — несжатые 8-битные RGB (w·h·3 байт),
+ * пишется /FlateDecode; alpha — маска прозрачности 8 бит (w·h байт) → /SMask, только вместе с rgb.
+ * sourceObj — номер объекта /XObject /Image в исходном файле, если изображение прочитано из него
+ * (тогда писатель переиспользует объект и не пишет картинку повторно — FR-55).
+ */
+class EmbeddedImage(
+    val widthPx: Int,
+    val heightPx: Int,
+    val jpeg: ByteArray? = null,
+    val rgb: ByteArray? = null,
+    val alpha: ByteArray? = null,
+    val sourceObj: Int? = null,
+) {
+    init {
+        require(widthPx > 0 && heightPx > 0) { "размер изображения" }
+        require((jpeg == null) != (rgb == null)) { "ровно одно из jpeg/rgb" }
+        require(rgb == null || rgb.size == widthPx * heightPx * 3) { "rgb: w·h·3" }
+        require(alpha == null || (rgb != null && alpha.size == widthPx * heightPx)) { "alpha: w·h и только с rgb" }
+    }
+}
+
+/**
+ * Фото на странице (v1.1). Записывается как /Stamp с /AP, содержащим изображение.
+ * Геометрия — в «координатах страницы»: центр, размеры (пункты) и угол по часовой на экране (градусы).
+ * Формулы углов / Rect / Matrix — docs/math-review-v11.md (реализация: core/.../geometry/ImageGeometry).
+ */
+data class ImageAnnotation(
+    override val pageIndex: Int,
+    val centerX: Float,
+    val centerY: Float,
+    val widthPt: Float,
+    val heightPt: Float,
+    val rotationDeg: Float,
+    val image: EmbeddedImage,
+    val opacity: Float = 1f,
+    override val nm: String = AnnotNames.next(),
+) : Annotation() {
+    override val bounds: PtRect get() = com.rassul.pdfreader.core.geometry.ImageGeometry.bounds(this)
 }
 
 /**

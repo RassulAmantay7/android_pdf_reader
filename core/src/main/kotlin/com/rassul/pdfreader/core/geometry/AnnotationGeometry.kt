@@ -45,6 +45,7 @@ object AnnotationGeometry {
         }
         is HighlightAnnotation -> a.rects.any { x >= it.left - tolPt && x <= it.right + tolPt && y >= it.top - tolPt && y <= it.bottom + tolPt }
         is NoteAnnotation -> x >= a.at.x - tolPt && x <= a.at.x + noteSizePt + tolPt && y >= a.at.y - tolPt && y <= a.at.y + noteSizePt + tolPt
+        is com.rassul.pdfreader.core.annot.ImageAnnotation -> ImageGeometry.hits(a, x, y, tolPt)
     }
 
     /**
