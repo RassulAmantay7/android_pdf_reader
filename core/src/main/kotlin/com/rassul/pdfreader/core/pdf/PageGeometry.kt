@@ -44,6 +44,21 @@ class PageGeometry(box: DoubleArray, val rotate: Int) {
         else -> doubleArrayOf(x0 + px, y1 - py)
     }
 
+    /**
+     * Обратное преобразование PDF → координаты страницы (обращение формул [toPdf],
+     * docs/math-review-v11.md №4): R0 (X−l, t−Y); R90 (Y−b, X−l); R180 (r−X, Y−b); R270 (t−Y, r−X).
+     */
+    fun toPage(ux: Double, uy: Double): DoubleArray = when (rotate) {
+        90 -> doubleArrayOf(uy - y0, ux - x0)
+        180 -> doubleArrayOf(x1 - ux, uy - y0)
+        270 -> doubleArrayOf(y1 - uy, x1 - ux)
+        else -> doubleArrayOf(ux - x0, y1 - uy)
+    }
+
+    /** Видимый размер страницы (W, H) в pt: W×H при 0/180, H×W при 90/270 (§7.7.3.3). */
+    fun visibleSize(): DoubleArray =
+        if (rotate == 90 || rotate == 270) doubleArrayOf(y1 - y0, x1 - x0) else doubleArrayOf(x1 - x0, y1 - y0)
+
     /** Прямоугольник страницы → нормализованный /Rect [llx lly urx ury] (§7.9.5). */
     fun rectToPdf(l: Double, t: Double, r: Double, b: Double): DoubleArray {
         val a = toPdf(l, t); val c = toPdf(r, b)

@@ -49,6 +49,9 @@ object PdfText {
     }
 
     fun ascii(s: String): PdfString = PdfString(s.toByteArray(Charsets.ISO_8859_1))
+
+    /** Текстовая строка: ASCII (печатные) — как есть (совпадает с PDFDocEncoding), иначе UTF-16BE с BOM (§7.9.2.2). */
+    fun encodeText(s: String): PdfString = if (s.all { it.code in 0x20..0x7E }) ascii(s) else encodeUtf16(s)
 }
 
 /** Запись объектов PDF в байты (синтаксис §7.3). */
