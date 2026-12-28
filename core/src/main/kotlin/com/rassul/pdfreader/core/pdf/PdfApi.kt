@@ -45,7 +45,7 @@ object PdfOwnAnnotations {
      * sourceObj = номер объекта изображения). Чужие аннотации не возвращаются. Битые — пропускаются.
      */
     @Throws(PdfFormatException::class)
-    fun read(pdf: ByteArray): List<Annotation> = TODO("CORE")
+    fun read(pdf: ByteArray): List<Annotation> = OwnAnnotationsImpl.read(pdf)
 
     /**
      * Инкрементальное обновление: убрать наши аннотации из /Annots всех страниц (для показа:
@@ -53,7 +53,7 @@ object PdfOwnAnnotations {
      * Если наших нет — вернуть исходный массив как есть.
      */
     @Throws(PdfFormatException::class)
-    fun strip(pdf: ByteArray): ByteArray = TODO("CORE")
+    fun strip(pdf: ByteArray): ByteArray = OwnAnnotationsImpl.strip(pdf)
 }
 
 object PdfAnnotationSync {
@@ -65,7 +65,7 @@ object PdfAnnotationSync {
      * Если менять нечего — вернуть исходный массив как есть (без новой ревизии).
      */
     @Throws(PdfFormatException::class)
-    fun sync(pdf: ByteArray, annotations: List<Annotation>): ByteArray = TODO("CORE")
+    fun sync(pdf: ByteArray, annotations: List<Annotation>): ByteArray = OwnAnnotationsImpl.sync(pdf, annotations)
 }
 
 object PdfFlattener {
@@ -74,11 +74,21 @@ object PdfFlattener {
      * переносятся в содержимое страниц; результат — чистая перезапись (FR-63).
      */
     @Throws(PdfFormatException::class)
-    fun flatten(pdf: ByteArray): ByteArray = TODO("CORE")
+    fun flatten(pdf: ByteArray): ByteArray = FlattenImpl.flatten(pdf).bytes
+
+    /**
+     * То же, что [flatten], плюс сведения для итогового сообщения (FR-62в, FR-62е):
+     * сколько пометок осталось аннотациями (нет готового вида, NoZoom/NoRotate) и оставлены ли поля формы.
+     */
+    @Throws(PdfFormatException::class)
+    fun flattenWithReport(pdf: ByteArray): FlattenReport = FlattenImpl.flatten(pdf)
 }
 
 object PdfRewriter {
     /** Чистая перезапись (FR-63): только достижимые объекты последней ревизии, одна таблица xref, без истории. */
     @Throws(PdfFormatException::class)
-    fun clean(pdf: ByteArray): ByteArray = TODO("CORE")
+    fun clean(pdf: ByteArray): ByteArray = CleanWriterImpl.clean(pdf)
 }
+
+/** Итог сплющивания: [keptNoAp] — пометок оставлено аннотациями; [formKept] — поля формы оставлены редактируемыми. */
+class FlattenReport(val bytes: ByteArray, val keptNoAp: Int, val formKept: Boolean)

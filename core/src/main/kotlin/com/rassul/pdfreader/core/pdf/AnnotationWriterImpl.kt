@@ -23,7 +23,11 @@ internal object AnnotationWriterImpl {
 
     /** Автор пометок (/T, §12.5.6.2 таблица 170). */
     private const val AUTHOR = "Я"
-    private const val DEFAULT_HIGHLIGHT_CA = 0.35
+    const val DEFAULT_HIGHLIGHT_CA = 0.35
+    /** /Name у наших фото-Stamp (§12.5.6.12: имя значка; у нас есть /AP, так что ридеры рисуют его). */
+    const val PHOTO_NAME = "RprPhoto"
+    /** Собственный ключ размещения фото [cx cy w h θ] в координатах видимой страницы (FR-55). */
+    const val GEOM_KEY = "RprGeom"
 
     fun append(pdf: ByteArray, annotations: List<Annotation>, now: ZonedDateTime = ZonedDateTime.now(ZoneOffset.UTC)): ByteArray {
         if (annotations.isEmpty()) return pdf
@@ -38,7 +42,7 @@ internal object AnnotationWriterImpl {
         }
     }
 
-    private class Writer(val doc: PdfDocument, val pdf: ByteArray, now: ZonedDateTime) {
+    internal class Writer(val doc: PdfDocument, val pdf: ByteArray, now: ZonedDateTime = ZonedDateTime.now(ZoneOffset.UTC)) {
         /** Номер → (поколение, объект) — что допишем в обновление. */
         val newObjs = LinkedHashMap<Int, Pair<Int, PdfObj>>()
         var next = doc.size
@@ -93,17 +97,54 @@ internal object AnnotationWriterImpl {
 
         fun add(o: PdfObj): PdfRef { val n = alloc(); newObjs[n] = 0 to o; return PdfRef(n, 0) }
 
+        /**
+         * v1.1: заменить массив /Annots страницы целиком (sync/strip). Как [attach]: если /Annots —
+         * ссылка на массив, переписывается объект-массив, иначе — новая версия страницы.
+         * Пустой список → ключ /Annots убирается из страницы (или пустой массив в объекте-массиве).
+         */
+        fun replaceAnnots(page: PageInfo, pageRef: PdfRef, items: List<PdfObj>) {
+            val raw = (newObjs[pageRef.num]?.second as? PdfDict ?: page.dict)["Annots"]
+            if (raw is PdfRef && doc.resolve(raw) is PdfArray) {
+                newObjs[raw.num] = doc.refGen(raw.num) to PdfArray(ArrayList(items))
+                return
+            }
+            val dict = (newObjs[pageRef.num]?.second as? PdfDict) ?: page.dict.copy()
+            if (items.isEmpty()) dict.map.remove("Annots") else dict["Annots"] = PdfArray(ArrayList(items))
+            newObjs[pageRef.num] = pageRef.gen to dict
+        }
+
+        /** Уже записанные в этом обновлении изображения: по идентичности объекта модели (FR-55: один раз). */
+        private val imageRefs = java.util.IdentityHashMap<com.rassul.pdfreader.core.annot.EmbeddedImage, PdfRef>()
+
+        /**
+         * Ссылка на Image XObject: EmbeddedImage.sourceObj, если в документе по этому номеру действительно
+         * изображение (переиспользование, FR-45/FR-55), иначе — новый объект (+ /SMask).
+         */
+        fun imageRef(img: com.rassul.pdfreader.core.annot.EmbeddedImage): PdfRef {
+            imageRefs[img]?.let { return it }
+            val src = img.sourceObj
+            val ref = if (src != null && src > 0 && (doc.getObject(src) as? PdfStream)?.dict?.get("Subtype").asName() == "Image") {
+                PdfRef(src, doc.refGen(src))
+            } else {
+                val b = PdfImages.build(img)
+                if (b.smask != null) b.link(add(b.smask))
+                add(b.image)
+            }
+            imageRefs[img] = ref
+            return ref
+        }
+
         // ---------------- аннотации ----------------
 
         fun build(a: Annotation, g: PageGeometry, page: PdfRef): PdfRef? = when (a) {
             is InkAnnotation -> ink(a, g, page)
             is HighlightAnnotation -> highlight(a, g, page)
             is NoteAnnotation -> note(a, g, page)
-            is ImageAnnotation -> TODO("CORE v1.1: /Stamp")
+            is ImageAnnotation -> stamp(a, g, page)
         }
 
         /** Общие ключи (§12.5.2 таблица 164, §12.5.6.2 таблица 170). */
-        fun base(subtype: String, rect: DoubleArray, page: PdfRef, color: Argb, ca: Double, ap: PdfRef): PdfDict = pdfDictOf(
+        fun base(subtype: String, rect: DoubleArray, page: PdfRef, color: Argb, ca: Double, ap: PdfRef, nm: String): PdfDict = pdfDictOf(
             "Type" to PdfName("Annot"),
             "Subtype" to PdfName(subtype),
             "Rect" to pdfNums(*rect),
@@ -114,7 +155,8 @@ internal object AnnotationWriterImpl {
             "M" to date,
             "CreationDate" to date,
             "T" to PdfText.encodeUtf16(AUTHOR),
-            "NM" to PdfText.ascii("pdfreader-" + UUID.randomUUID()),
+            // v1.1 FR-45: /NM из модели — по нему sync находит и заменяет прежнюю версию (§12.5.2 табл. 164).
+            "NM" to PdfText.encodeText(nm),
             "AP" to pdfDictOf("N" to ap), // §12.5.5: внешний вид обязателен для видимости во всех ридерах
         )
 
@@ -145,7 +187,7 @@ internal object AnnotationWriterImpl {
             }
             c.append("Q\n")
             val ap = add(form(rect, null, c, gs(ca, null)))
-            val d = base("Ink", rect, page, a.color, ca, ap)
+            val d = base("Ink", rect, page, a.color, ca, ap, a.nm)
             d["InkList"] = PdfArray(strokes.mapTo(ArrayList<PdfObj>()) { pdfNums(*it) })
             d["BS"] = pdfDictOf("Type" to PdfName("Border"), "W" to PdfNum(w, false), "S" to PdfName("S"))
             return add(d)
@@ -185,7 +227,7 @@ internal object AnnotationWriterImpl {
             }
             c.append("Q\n")
             val ap = add(form(rect, null, c, gs(ca, "Multiply")))
-            val d = base("Highlight", rect, page, a.color, ca, ap)
+            val d = base("Highlight", rect, page, a.color, ca, ap, a.nm)
             d["QuadPoints"] = PdfArray(quads.flatMapTo(ArrayList<PdfObj>()) { q -> q.map { PdfNum(it, false) } })
             if (a.text.isNotEmpty()) d["Contents"] = PdfText.encodeUtf16(a.text)
             return add(d)
@@ -223,10 +265,53 @@ internal object AnnotationWriterImpl {
                 .append("4 14.5 m 12 14.5 l S\n4 10.5 m 16 10.5 l S\n4 6.5 m 16 6.5 l S\n")
                 .append("Q\n")
             val ap = add(form(doubleArrayOf(0.0, 0.0, s, s), g.formMatrix(), c, gs(ca, null)))
-            val d = base("Text", rect, page, a.color, ca, ap)
+            val d = base("Text", rect, page, a.color, ca, ap, a.nm)
             d["Name"] = PdfName("Note")
             d["Open"] = PdfBool(false)
             d["Contents"] = PdfText.encodeUtf16(a.text)
+            return add(d)
+        }
+
+        /**
+         * v1.1 фото: /Stamp (§12.5.6.12 таблица 181) с /AP /N по варианту B docs/math-review-v11.md №9:
+         * /Rect = оболочка фото, округлённая наружу до целых; /BBox = /Rect; /Matrix = I;
+         * поток «q [/GS0 gs] F cm /Im0 Do Q», F — матрица фото (№6). При Matrix = I и BBox = Rect
+         * матрица A алгоритма §12.5.5 — единичная, т.е. просмотрщик рисует без масштабирования.
+         * Непрозрачность — только через ExtGState в /AP (не /CA аннотации — иначе часть ридеров
+         * применит её дважды; П7). /RprGeom [cx cy w h θ] — собственный ключ размещения (FR-55),
+         * при чтении только подсказка: истина — матрица из /AP (П5).
+         */
+        fun stamp(a: ImageAnnotation, g: PageGeometry, page: PdfRef): PdfRef? {
+            if (!(a.widthPt > 0f && a.heightPt > 0f) || !a.centerX.isFinite() || !a.centerY.isFinite() || !a.rotationDeg.isFinite()) return null
+            val f = PhotoPdfGeometry.photoMatrix(a.centerX.toDouble(), a.centerY.toDouble(), a.widthPt.toDouble(), a.heightPt.toDouble(), a.rotationDeg.toDouble(), g)
+            val rect = PhotoPdfGeometry.photoRect(f)
+            val ca = a.opacity.toDouble().coerceIn(0.0, 1.0)
+            val img = imageRef(a.image)
+            val c = StringBuilder("q\n")
+            if (ca < 1.0) c.append("/GS0 gs\n")
+            c.append(f.joinToString(" ") { n(it) }).append(" cm\n/Im0 Do\nQ\n")
+            val form = form(rect, PhotoPdfGeometry.IDENTITY, c, gs(ca, null))
+            (form.dict["Resources"] as PdfDict)["XObject"] = pdfDictOf("Im0" to img)
+            val ap = add(form)
+            val d = pdfDictOf(
+                "Type" to PdfName("Annot"),
+                "Subtype" to PdfName("Stamp"),
+                "Name" to PdfName(PHOTO_NAME),
+                "Rect" to pdfNums(*rect),
+                "P" to page,
+                "F" to PdfNum(4),
+                "NM" to PdfText.encodeText(a.nm),
+                "Contents" to PdfText.encodeUtf16("Фото"),
+                "M" to date,
+                "CreationDate" to date,
+                "T" to PdfText.encodeUtf16(AUTHOR),
+                GEOM_KEY to pdfNums(
+                    PhotoPdfGeometry.round4(a.centerX.toDouble()), PhotoPdfGeometry.round4(a.centerY.toDouble()),
+                    PhotoPdfGeometry.round4(a.widthPt.toDouble()), PhotoPdfGeometry.round4(a.heightPt.toDouble()),
+                    PhotoPdfGeometry.round4(a.rotationDeg.toDouble()),
+                ),
+                "AP" to pdfDictOf("N" to ap),
+            )
             return add(d)
         }
 
