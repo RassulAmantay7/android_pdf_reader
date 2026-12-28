@@ -151,6 +151,9 @@ class AnnotationSession {
 
     fun add(a: Annotation) { items.add(a); push(Op.Add(a)) }
 
+    /** Исходное состояние сеанса (пометки, прочитанные из файла) — без записи в историю отмены (v1.1, D2). */
+    fun load(list: List<Annotation>) { items.addAll(list) }
+
     fun remove(a: Annotation): Boolean {
         val i = items.indexOf(a); if (i < 0) return false
         items.removeAt(i); push(Op.Remove(a, i)); return true

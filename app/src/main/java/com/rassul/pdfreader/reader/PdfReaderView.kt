@@ -578,21 +578,10 @@ class PdfReaderView(context: Context) : View(context) {
     /** Заменить пометку (с отменой). */
     fun replaceAnnotation(old: Annotation, new: Annotation): Boolean = opReplace(old, new).also { if (it) { revalidateSelection(); annotationsChanged() } }
 
-    /**
-     * Исходное состояние сеанса — наши пометки, прочитанные из файла (D2): БЕЗ записи в историю отмены.
-     * TODO(T5): заменить на AnnotationSession.load(…), когда он появится в контракте :core;
-     * пока — прямое добавление в внутренний список через отражение (класс наш), иначе — обычный add.
-     */
+    /** Исходное состояние сеанса — наши пометки, прочитанные из файла (D2): без записи в историю отмены. */
     fun loadInitial(list: List<Annotation>) {
         if (list.isEmpty()) return
-        val ok = try {
-            val f = AnnotationSession::class.java.getDeclaredField("items")
-            f.isAccessible = true
-            @Suppress("UNCHECKED_CAST")
-            (f.get(annotations) as java.util.ArrayList<Annotation>).addAll(list)
-            true
-        } catch (_: Throwable) { false }
-        if (!ok) { for (a in list) annotations.add(a); /* отмена дойдёт и до них — допустимо */ undoDepth += list.size }
+        annotations.load(list)
         annotationsChanged()
     }
 
