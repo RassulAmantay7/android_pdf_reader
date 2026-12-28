@@ -30,7 +30,7 @@ import com.rassul.pdfreader.core.annot.Annotation
 import com.rassul.pdfreader.core.annot.AnnotationSession
 import com.rassul.pdfreader.core.annot.EmbeddedImage
 import com.rassul.pdfreader.core.annot.ImageAnnotation
-import com.rassul.pdfreader.photo.PhotoGestures
+import com.rassul.pdfreader.core.geometry.ImageGeometry
 import com.rassul.pdfreader.reader.view.ImageBitmapCache
 import com.rassul.pdfreader.core.annot.HighlightAnnotation
 import com.rassul.pdfreader.core.annot.InkAnnotation
@@ -679,10 +679,10 @@ class PdfReaderView(context: Context) : View(context) {
         if (!ready) return null
         val page = currentPage
         val pw = widthsPt[page]; val ph = heightsPt[page]
-        val (w, h) = PhotoGestures.insertSize(img.widthPx, img.heightPx, pw, ph)
+        val (w, h) = ImageGeometry.insertSize(pw, ph, img.widthPx, img.heightPx)
         val c = visibleCenterPt(page)
-        val (cx, cy) = PhotoGestures.insertCenter(c.x, c.y, w, h, pw, ph)
-        val a = ImageAnnotation(page, cx, cy, w, h, 0f, img)
+        val ctr = ImageGeometry.insertCenter(c.x, c.y, w, h, pw, ph)
+        val a = ImageAnnotation(page, ctr.x, ctr.y, w, h, 0f, img)
         if (bitmap != null) imageCache.put(img, bitmap)
         opAdd(a)
         if (tool != Tool.PHOTO) tool = Tool.PHOTO
@@ -717,7 +717,7 @@ class PdfReaderView(context: Context) : View(context) {
     fun rotateSelectedImage90(): Boolean {
         val a = selectedImage ?: return false
         cancelPhotoGesture()
-        val n = a.copy(rotationDeg = PhotoGestures.snap(a.rotationDeg + 90f))
+        val n = a.copy(rotationDeg = ImageGeometry.snapRotation(a.rotationDeg + 90f))
         if (!opReplace(a, n)) return false
         onImageSelectionChanged?.invoke(n)
         annotationsChanged()
@@ -728,9 +728,7 @@ class PdfReaderView(context: Context) : View(context) {
     fun scaleSelectedImage(k: Float): Boolean {
         val a = selectedImage ?: return false
         cancelPhotoGesture()
-        val s = maxOf(k, PhotoGestures.minScale(a.widthPt, a.heightPt))
-        val w = a.widthPt * s
-        val n = a.copy(widthPt = w, heightPt = PhotoGestures.heightFor(w, a.image.widthPx, a.image.heightPx))
+        val n = ImageGeometry.resized(a, k)
         if (!opReplace(a, n)) return false
         onImageSelectionChanged?.invoke(n)
         annotationsChanged()
@@ -744,11 +742,8 @@ class PdfReaderView(context: Context) : View(context) {
         return (u * c - v * sn) to (u * sn + v * c)
     }
 
-    /** Попадание точки (pt) в повёрнутый прямоугольник фото: обратный поворот на −θ (№1). */
-    private fun imageHit(a: ImageAnnotation, x: Float, y: Float, tol: Float): Boolean {
-        val (u, v) = rot(x - a.centerX, y - a.centerY, -a.rotationDeg)
-        return kotlin.math.abs(u) <= a.widthPt / 2f + tol && kotlin.math.abs(v) <= a.heightPt / 2f + tol
-    }
+    /** Попадание точки (pt) в повёрнутый прямоугольник фото (ядро: обращение №1). */
+    private fun imageHit(a: ImageAnnotation, x: Float, y: Float, tol: Float): Boolean = ImageGeometry.hits(a, x, y, tol)
 
     private val photoHandleTouchPx get() = 24f * density   // зона касания 48 dp (NFR-20)
     private val photoHandleDrawPx get() = 8f * density
@@ -761,13 +756,12 @@ class PdfReaderView(context: Context) : View(context) {
         val a = selectedImage ?: return null
         val b = pageScreenBox(a.pageIndex) ?: return null
         val s = b.width / widthsPt[a.pageIndex]
-        val hw = a.widthPt / 2f; val hh = a.heightPt / 2f
+        val hh = a.heightPt / 2f
         val (rx, ry) = rot(0f, -hh - photoRotateOffsetPx / s, a.rotationDeg)
         if (hypot(sx - (b.left + (a.centerX + rx) * s), sy - (b.top + (a.centerY + ry) * s)) <= photoHandleTouchPx)
             return Triple(PhotoPart.ROTATE, a.centerX + rx, a.centerY + ry)
-        for ((u, v) in listOf(-hw to -hh, hw to -hh, hw to hh, -hw to hh)) {
-            val (dx, dy) = rot(u, v, a.rotationDeg)
-            val kx = a.centerX + dx; val ky = a.centerY + dy
+        for (k in ImageGeometry.corners(a)) {
+            val kx = k.x; val ky = k.y
             if (hypot(sx - (b.left + kx * s), sy - (b.top + ky * s)) <= photoHandleTouchPx) return Triple(PhotoPart.CORNER, kx, ky)
         }
         return null
@@ -819,8 +813,8 @@ class PdfReaderView(context: Context) : View(context) {
         if (e.pointerCount < 2) return
         photoStart = a // новый отсчёт масштаба — от текущего вида
         photoRawAngle = a.rotationDeg
-        photoD0 = PhotoGestures.dist(e.getX(0), e.getY(0), e.getX(1), e.getY(1))
-        photoPrevPhi = PhotoGestures.fingerAngle(e.getX(0), e.getY(0), e.getX(1), e.getY(1))
+        photoD0 = hypot(e.getX(1) - e.getX(0), e.getY(1) - e.getY(0))
+        photoPrevPhi = ImageGeometry.fingerAngle(PtPoint(e.getX(0), e.getY(0)), PtPoint(e.getX(1), e.getY(1)))
         photoMidX0 = (e.getX(0) + e.getX(1)) / 2f; photoMidY0 = (e.getY(0) + e.getY(1)) / 2f
         dragMode = Drag.PHOTO_TWO
     }
@@ -835,36 +829,31 @@ class PdfReaderView(context: Context) : View(context) {
         val n: ImageAnnotation = when (dragMode) {
             Drag.PHOTO_MOVE -> {
                 val p = toPagePt(page, e.x, e.y) ?: return
-                val (cx, cy) = PhotoGestures.clampCenter(st.centerX + p.x - photoPageX0, st.centerY + p.y - photoPageY0, pw, ph)
-                st.copy(centerX = cx, centerY = cy)
+                ImageGeometry.clampCenter(st.copy(centerX = st.centerX + p.x - photoPageX0, centerY = st.centerY + p.y - photoPageY0), pw, ph)
             }
             Drag.PHOTO_CORNER -> {
                 val p = toPagePt(page, e.x, e.y) ?: return
-                val k = PhotoGestures.cornerScale(st.centerX, st.centerY, photoCornerX0, photoCornerY0, p.x, p.y, st.widthPt, st.heightPt)
-                val w = st.widthPt * k
-                st.copy(widthPt = w, heightPt = PhotoGestures.heightFor(w, st.image.widthPx, st.image.heightPx))
+                // s ≤ s_min (в т. ч. палец за центром) прижимает resized — фото не переворачивается (№12)
+                ImageGeometry.resized(st, ImageGeometry.cornerScale(st.centerX, st.centerY, PtPoint(photoCornerX0, photoCornerY0), p))
             }
             Drag.PHOTO_ROTATE -> {
                 val p = toPagePt(page, e.x, e.y) ?: return
-                photoRawAngle = PhotoGestures.handleAngle(st.centerX, st.centerY, p.x, p.y)
-                st.copy(rotationDeg = PhotoGestures.snap(photoRawAngle))
+                photoRawAngle = ImageGeometry.handleRotation(st.centerX, st.centerY, p)
+                st.copy(rotationDeg = ImageGeometry.snapRotation(photoRawAngle))
             }
             Drag.PHOTO_TWO -> {
                 if (e.pointerCount < 2) return
                 val x1 = e.getX(0); val y1 = e.getY(0); val x2 = e.getX(1); val y2 = e.getY(1)
-                val d = PhotoGestures.dist(x1, y1, x2, y2)
-                if (d >= 8f * density) { // при |p1−p2| < 8 dp угол не обновляем (№13)
-                    val phi = PhotoGestures.fingerAngle(x1, y1, x2, y2)
-                    if (!photoPrevPhi.isNaN()) photoRawAngle += PhotoGestures.angleDelta(photoPrevPhi, phi)
+                val d = hypot(x2 - x1, y2 - y1)
+                if (d >= ImageGeometry.MIN_FINGER_DIST_DP * density) { // при |p1−p2| < 8 dp угол не обновляем (№13)
+                    val phi = ImageGeometry.fingerAngle(PtPoint(x1, y1), PtPoint(x2, y2))
+                    if (!photoPrevPhi.isNaN()) photoRawAngle += ImageGeometry.rotationDelta(photoPrevPhi, phi)
                     photoPrevPhi = phi
                 }
-                val k = PhotoGestures.pinchScale(photoD0, d, st.widthPt, st.heightPt)
-                val w = st.widthPt * k
                 val mx = (x1 + x2) / 2f; val my = (y1 + y2) / 2f
-                val (cx, cy) = PhotoGestures.clampCenter(st.centerX + (mx - photoMidX0) / s, st.centerY + (my - photoMidY0) / s, pw, ph)
-                st.copy(centerX = cx, centerY = cy, widthPt = w,
-                    heightPt = PhotoGestures.heightFor(w, st.image.widthPx, st.image.heightPx),
-                    rotationDeg = PhotoGestures.snap(photoRawAngle))
+                val r = ImageGeometry.resized(st, ImageGeometry.pinchScale(photoD0, d))
+                ImageGeometry.clampCenter(r.copy(centerX = st.centerX + (mx - photoMidX0) / s, centerY = st.centerY + (my - photoMidY0) / s,
+                    rotationDeg = ImageGeometry.snapRotation(photoRawAngle)), pw, ph)
             }
             else -> return
         }
