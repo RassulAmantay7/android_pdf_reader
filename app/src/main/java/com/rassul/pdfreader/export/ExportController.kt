@@ -26,6 +26,8 @@ import android.widget.SeekBar
 import android.widget.TextView
 import com.rassul.pdfreader.core.annot.Annotation
 import com.rassul.pdfreader.core.annot.ImageAnnotation
+import com.rassul.pdfreader.core.export.PageRanges
+import com.rassul.pdfreader.core.export.RasterMath
 import com.rassul.pdfreader.core.pdf.PdfFlattener
 import com.rassul.pdfreader.core.pdf.PdfFormatException
 import com.rassul.pdfreader.core.pdf.PdfRewriter

@@ -8,6 +8,7 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import com.rassul.pdfreader.core.provider.ProviderPathCheck
 import java.io.File
 import java.io.FileNotFoundException
 
@@ -39,7 +40,9 @@ class FilesProvider : ContentProvider() {
         fun uriFor(ctx: Context, f: File): Uri {
             val cache = ctx.cacheDir.canonicalFile
             val c = f.canonicalFile
-            val rel = c.path.removePrefix(cache.path).trimStart('/')
+            // Префикс — вместе с разделителем: иначе «…/cacheshare/x» сошёл бы за «…/cache» + «share/x».
+            require(c.path.startsWith(cache.path + File.separator)) { "Файл вне cacheDir" }
+            val rel = c.path.substring(cache.path.length + 1)
             require(rel.startsWith("$ROOT_SHARE/") || rel.startsWith("$ROOT_CAMERA/")) { "Файл вне share/camera" }
             val b = Uri.Builder().scheme("content").authority(authority(ctx))
             for (seg in rel.split('/')) b.appendPath(seg)
@@ -101,33 +104,4 @@ class FilesProvider : ContentProvider() {
     override fun insert(uri: Uri, values: ContentValues?): Uri? = throw UnsupportedOperationException("insert")
     override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
-}
-
-/**
- * Проверка путей провайдера — чистые функции (без Android). FR-59.
- * TODO(T5): при появлении ProviderPaths в :core — перейти на него.
- */
-object ProviderPathCheck {
-    /**
-     * Файл base/segs, если после канонизации (раскрытие «..», символических ссылок) он лежит строго
-     * внутри base; иначе null. Сегменты «.», «..», пустые и с «/» или «\u0000» отклоняются сразу.
-     */
-    fun resolve(base: File, segs: List<String>): File? {
-        if (segs.isEmpty()) return null
-        for (s in segs) if (s.isEmpty() || s == "." || s == ".." || s.contains('/') || s.contains('\\') || s.contains('\u0000')) return null
-        return try {
-            val b = base.canonicalFile
-            var f = b
-            for (s in segs) f = File(f, s)
-            val c = f.canonicalFile
-            if (c.path.startsWith(b.path + File.separator)) c else null
-        } catch (_: Exception) { null }
-    }
-
-    fun mimeOf(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
-        "pdf" -> "application/pdf"
-        "png" -> "image/png"
-        "jpg", "jpeg" -> "image/jpeg"
-        else -> "application/octet-stream"
-    }
 }

@@ -11,7 +11,6 @@ import android.net.Uri
 import com.rassul.pdfreader.core.annot.EmbeddedImage
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 /** Подготовленное фото: данные для PDF и готовый растр для показа (тот же размер). */
 class PreparedPhoto(val image: EmbeddedImage, val bitmap: Bitmap)
@@ -32,12 +31,8 @@ object PhotoPrep {
     const val JPEG_QUALITY = 85
 
     /** Целевой размер: длинная сторона ≤ maxSide, пропорции сохраняются (FR-52 п. 3). */
-    fun fitLongSide(w: Int, h: Int, maxSide: Int = MAX_SIDE): Pair<Int, Int> {
-        val m = max(w, h)
-        if (m <= maxSide) return w to h
-        val k = maxSide.toDouble() / m
-        return max(1, (w * k).roundToInt()) to max(1, (h * k).roundToInt())
-    }
+    fun fitLongSide(w: Int, h: Int, maxSide: Int = MAX_SIDE): Pair<Int, Int> =
+        com.rassul.pdfreader.core.geometry.ImageGeometry.fitLongSide(w, h, maxSide)
 
     fun prepare(ctx: Context, uri: Uri): PreparedPhoto {
         val bmp = try { decodeWithImageDecoder(ctx, uri) } catch (_: Throwable) { null }
@@ -79,7 +74,9 @@ object PhotoPrep {
         } catch (_: Exception) { null } ?: ExifInterface.ORIENTATION_NORMAL
         val m = exifMatrix(orientation)
         val (tw, th) = fitLongSide(bmp.width, bmp.height)
-        if (tw != bmp.width) m.preScale(tw.toFloat() / bmp.width, th.toFloat() / bmp.height)
+        // Масштаб в системе исходного растра (preScale = сначала масштаб, потом EXIF-поворот).
+        // Проверять обе стороны: у узких картинок (1×5000 → 1×2048) ширина не меняется.
+        if (tw != bmp.width || th != bmp.height) m.preScale(tw.toFloat() / bmp.width, th.toFloat() / bmp.height)
         if (!m.isIdentity) {
             val r = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
             if (r !== bmp) bmp.recycle()

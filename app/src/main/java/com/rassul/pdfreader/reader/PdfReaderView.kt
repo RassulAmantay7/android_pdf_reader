@@ -733,11 +733,9 @@ class PdfReaderView(context: Context) : View(context) {
         return (u * c - v * sn) to (u * sn + v * c)
     }
 
-    /** Попадание точки (pt) в повёрнутый прямоугольник фото: обратный поворот на −θ (№1). */
-    private fun imageHit(a: ImageAnnotation, x: Float, y: Float, tol: Float): Boolean {
-        val (u, v) = rot(x - a.centerX, y - a.centerY, -a.rotationDeg)
-        return kotlin.math.abs(u) <= a.widthPt / 2f + tol && kotlin.math.abs(v) <= a.heightPt / 2f + tol
-    }
+    /** Попадание точки (pt) в повёрнутый прямоугольник фото: обратный поворот на −θ (№1) — ядро. */
+    private fun imageHit(a: ImageAnnotation, x: Float, y: Float, tol: Float): Boolean =
+        com.rassul.pdfreader.core.geometry.ImageGeometry.hits(a, x, y, tol)
 
     private val photoHandleTouchPx get() = 24f * density   // зона касания 48 dp (NFR-20)
     private val photoHandleDrawPx get() = 8f * density

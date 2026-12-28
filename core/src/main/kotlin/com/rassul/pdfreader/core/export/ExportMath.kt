@@ -1,4 +1,4 @@
-package com.rassul.pdfreader.export
+package com.rassul.pdfreader.core.export
 
 import kotlin.math.floor
 import kotlin.math.max
@@ -6,7 +6,8 @@ import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 /*
- * Чистые функции экспорта (без Android). TODO(T5): при появлении PageRanges в :core перейти на него.
+ * Чистые функции экспорта (без Android), FR-61; перенесены из :app (аудит v1.1, NFR-27).
+ * Формулы растра — docs/math-review-v11.md №16–18.
  */
 
 /** Разбор диапазона страниц «1-3, 5, 8-10» (FR-61). Номера 1…M; результат — индексы с 0, по возрастанию, без повторов. null — ошибка. */
