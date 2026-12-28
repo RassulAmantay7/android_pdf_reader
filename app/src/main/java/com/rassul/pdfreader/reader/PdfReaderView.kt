@@ -26,7 +26,12 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.widget.OverScroller
+import com.rassul.pdfreader.core.annot.Annotation
 import com.rassul.pdfreader.core.annot.AnnotationSession
+import com.rassul.pdfreader.core.annot.EmbeddedImage
+import com.rassul.pdfreader.core.annot.ImageAnnotation
+import com.rassul.pdfreader.photo.PhotoGestures
+import com.rassul.pdfreader.reader.view.ImageBitmapCache
 import com.rassul.pdfreader.core.annot.HighlightAnnotation
 import com.rassul.pdfreader.core.annot.InkAnnotation
 import com.rassul.pdfreader.core.annot.NoteAnnotation
@@ -74,7 +79,8 @@ data class SearchHit(val page: Int, val rectsPt: List<RectF>)
 /** Текущее выделение текста. anchorOnScreen — прямоугольник в координатах View для показа меню. */
 data class TextSelection(val page: Int, val text: String, val rectsPt: List<RectF>, val anchorOnScreen: RectF)
 
-enum class Tool { NONE, PEN, HIGHLIGHTER, ERASER, NOTE }
+/** PHOTO (v1.1) — выделение и правка фото на странице (FR-54). */
+enum class Tool { NONE, PEN, HIGHLIGHTER, ERASER, NOTE, PHOTO }
 
 class PdfReaderView(context: Context) : View(context) {
 
@@ -123,6 +129,7 @@ class PdfReaderView(context: Context) : View(context) {
             field = v
             strokePoints = null; strokePage = -1
             if (dragMode == Drag.STROKE || dragMode == Drag.ERASE) dragMode = Drag.NONE
+            if (v != Tool.PHOTO) { cancelPhotoGesture(); selectImage(null) }
             invalidate()
         }
 
@@ -155,6 +162,8 @@ class PdfReaderView(context: Context) : View(context) {
     var onFormWidgetTapped: ((page: Int, widget: FormWidgetInfo) -> Unit)? = null
     /** Внешняя ссылка (http/mailto…). */
     var onExternalLink: ((Uri) -> Unit)? = null
+    /** v1.1: выделенное фото изменилось (null — выделение снято). */
+    var onImageSelectionChanged: ((ImageAnnotation?) -> Unit)? = null
 
     // ---------------------------------------------------------------- состояние
 
@@ -233,7 +242,8 @@ class PdfReaderView(context: Context) : View(context) {
     private var selSerial = 0
 
     // жесты
-    private enum class Drag { NONE, SELECT_EXTEND, HANDLE_START, HANDLE_END, STROKE, ERASE }
+    private enum class Drag { NONE, SELECT_EXTEND, HANDLE_START, HANDLE_END, STROKE, ERASE,
+        PHOTO_MOVE, PHOTO_CORNER, PHOTO_ROTATE, PHOTO_TWO, /** второй палец отпущен — ждём ACTION_UP */ PHOTO_DONE }
     private var dragMode = Drag.NONE
     private var strokePoints: ArrayList<PtPoint>? = null
     private var strokePage = -1
@@ -269,7 +279,9 @@ class PdfReaderView(context: Context) : View(context) {
         pageGen.clear(); globalGen++
         searchHits = emptyList(); searchCurrent = null
         if (selection != null) clearSelection()
-        if (doc == null || old == null || old.uri != doc.uri) annotations.clear()
+        if (doc == null || old == null || old.uri != doc.uri) { annotations.clear(); resetHistory(); imageCache.clear() }
+        cancelPhotoGesture()
+        selectImage(null)
         docSerial++
         this.doc = doc
         pageCount = doc?.pageCount ?: 0
@@ -442,7 +454,7 @@ class PdfReaderView(context: Context) : View(context) {
     fun highlightSelection() {
         val s = selection ?: return
         if (s.rectsPt.isEmpty()) return
-        annotations.add(HighlightAnnotation(s.page, s.rectsPt.map { PtRect(it.left, it.top, it.right, it.bottom) }, highlighterColor, s.text))
+        opAdd(HighlightAnnotation(s.page, s.rectsPt.map { PtRect(it.left, it.top, it.right, it.bottom) }, highlighterColor, s.text))
         clearSelection()
         annotationsChanged()
     }
@@ -508,30 +520,379 @@ class PdfReaderView(context: Context) : View(context) {
         val half = NoteAnnotation.ICON_SIZE_PT / 2f
         val x = (xPt - half).coerceIn(0f, maxOf(0f, widthsPt[page] - NoteAnnotation.ICON_SIZE_PT))
         val y = (yPt - half).coerceIn(0f, maxOf(0f, heightsPt[page] - NoteAnnotation.ICON_SIZE_PT))
-        annotations.add(NoteAnnotation(page, PtPoint(x, y), text, noteColor))
+        opAdd(NoteAnnotation(page, PtPoint(x, y), text, noteColor))
         annotationsChanged()
     }
 
     fun undo(): Boolean {
-        val r = annotations.undo()
-        if (r) annotationsChanged()
+        cancelPhotoGesture()
+        if (undoDepth <= 0 && !annotations.canUndo) return false
+        val pair = undoDepth in pairTops
+        var r = annotations.undo()
+        if (r) { undoDepth--; redoDepth++ }
+        if (r && pair) {
+            pairTops.remove(undoDepth + 1)
+            if (annotations.undo()) { undoDepth--; redoDepth++ }
+            pairRedoTops.add(redoDepth)
+        }
+        if (r) { revalidateSelection(); annotationsChanged() }
         return r
     }
 
     fun redo(): Boolean {
+        cancelPhotoGesture()
+        val pair = redoDepth in pairRedoTops
         val r = annotations.redo()
-        if (r) annotationsChanged()
+        if (r) { redoDepth--; undoDepth++ }
+        if (r && pair) {
+            pairRedoTops.remove(redoDepth + 1)
+            if (annotations.redo()) { redoDepth--; undoDepth++ }
+            pairTops.add(undoDepth)
+        }
+        if (r) { revalidateSelection(); annotationsChanged() }
         return r
+    }
+
+    // ---------------------------------------------------------------- v1.1: правки сеанса и составные шаги
+
+    /*
+     * Все правки сеанса идут через opAdd/opRemove/opReplace: так view знает глубину стеков отмены и
+     * может отменять «составные» шаги (например, «На передний план» = remove + add) одним нажатием.
+     */
+    private var undoDepth = 0
+    private var redoDepth = 0
+    private val pairTops = HashSet<Int>()
+    private val pairRedoTops = HashSet<Int>()
+
+    private fun resetHistory() { undoDepth = 0; redoDepth = 0; pairTops.clear(); pairRedoTops.clear() }
+    private fun pushed() { undoDepth++; redoDepth = 0; pairRedoTops.clear() }
+
+    private fun opAdd(a: Annotation) { annotations.add(a); pushed() }
+    private fun opRemove(a: Annotation): Boolean = annotations.remove(a).also { if (it) pushed() }
+    private fun opReplace(old: Annotation, new: Annotation): Boolean = annotations.replace(old, new).also { if (it) pushed() }
+
+    /** Добавить пометку в сеанс (с отменой). */
+    fun addAnnotation(a: Annotation) { opAdd(a); annotationsChanged() }
+    /** Удалить пометку из сеанса (с отменой). */
+    fun removeAnnotation(a: Annotation): Boolean = opRemove(a).also { if (it) { revalidateSelection(); annotationsChanged() } }
+    /** Заменить пометку (с отменой). */
+    fun replaceAnnotation(old: Annotation, new: Annotation): Boolean = opReplace(old, new).also { if (it) { revalidateSelection(); annotationsChanged() } }
+
+    /**
+     * Исходное состояние сеанса — наши пометки, прочитанные из файла (D2): БЕЗ записи в историю отмены.
+     * TODO(T5): заменить на AnnotationSession.load(…), когда он появится в контракте :core;
+     * пока — прямое добавление в внутренний список через отражение (класс наш), иначе — обычный add.
+     */
+    fun loadInitial(list: List<Annotation>) {
+        if (list.isEmpty()) return
+        val ok = try {
+            val f = AnnotationSession::class.java.getDeclaredField("items")
+            f.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            (f.get(annotations) as java.util.ArrayList<Annotation>).addAll(list)
+            true
+        } catch (_: Throwable) { false }
+        if (!ok) { for (a in list) annotations.add(a); /* отмена дойдёт и до них — допустимо */ undoDepth += list.size }
+        annotationsChanged()
+    }
+
+    /** Заменить всё содержимое сеанса (восстановление черновика) — одним отменяемым набором шагов. */
+    fun replaceAll(list: List<Annotation>) {
+        cancelPhotoGesture(); selectImage(null)
+        for (a in annotations.all) opRemove(a)
+        for (a in list) opAdd(a)
+        annotationsChanged()
     }
 
     /** Перерисовать пометки после прямой правки [annotations] снаружи (replace/remove заметки). */
     fun refreshAnnotations() = annotationsChanged()
 
     private fun annotationsChanged() {
-        overlay.retain(annotations.all)
+        val all = annotations.all
+        overlay.retain(all)
+        imageCache.retain(all.mapNotNull { (it as? ImageAnnotation)?.image })
         invalidate()
         onAnnotationsChanged?.invoke()
     }
+
+    // ================================================================ v1.1: фото (FR-51…FR-57)
+
+    /** Растры фото для показа (≤ ⅛ кучи). */
+    private val imageCache = ImageBitmapCache(Runtime.getRuntime().maxMemory() / 8) { invalidate() }
+
+    private var selectedNm: String? = null
+    /** Фото во время жеста (в сеанс попадает одной заменой по окончании). */
+    private var liveImage: ImageAnnotation? = null
+    private var photoStart: ImageAnnotation? = null
+    private var photoPageX0 = 0f
+    private var photoPageY0 = 0f
+    private var photoCornerX0 = 0f
+    private var photoCornerY0 = 0f
+    /** «Сырой» угол жеста; показывается и пишется snap(raw) (docs/math-review-v11.md №2). */
+    private var photoRawAngle = 0f
+    private var photoPrevPhi = Float.NaN
+    private var photoD0 = 0f
+    private var photoMidX0 = 0f
+    private var photoMidY0 = 0f
+
+    /** Выделенное фото (из сеанса) или null. */
+    val selectedImage: ImageAnnotation?
+        get() { val nm = selectedNm ?: return null; return annotations.all.firstOrNull { it is ImageAnnotation && it.nm == nm } as? ImageAnnotation }
+
+    private fun selectImage(a: ImageAnnotation?) {
+        val nm = a?.nm
+        if (nm == selectedNm) return
+        selectedNm = nm
+        invalidate()
+        onImageSelectionChanged?.invoke(a)
+    }
+
+    /** После отмены/удаления: выделенного фото может больше не быть. */
+    private fun revalidateSelection() {
+        val nm = selectedNm ?: return
+        val cur = selectedImage
+        if (cur == null) { selectedNm = null; onImageSelectionChanged?.invoke(null) } else if (cur.nm == nm) onImageSelectionChanged?.invoke(cur)
+    }
+
+    /** Снять выделение фото. */
+    fun clearImageSelection() { cancelPhotoGesture(); selectImage(null) }
+
+    /** Центр видимой части страницы, pt (FR-53). */
+    fun visibleCenterPt(page: Int): PtPoint {
+        val b = pageScreenBox(page)
+        if (b == null || page !in 0 until pageCount) return PtPoint(widthsPt.getOrElse(page) { 0f } / 2f, heightsPt.getOrElse(page) { 0f } / 2f)
+        val l = maxOf(b.left, 0f); val t = maxOf(b.top, 0f); val r = minOf(b.right, width.toFloat()); val bt = minOf(b.bottom, height.toFloat())
+        val s = b.width / widthsPt[page]
+        if (r <= l || bt <= t) return PtPoint(widthsPt[page] / 2f, heightsPt[page] / 2f)
+        return PtPoint(((l + r) / 2f - b.left) / s, ((t + bt) / 2f - b.top) / s)
+    }
+
+    /** Размер страницы, pt (0, если нет). */
+    fun pageSizePt(page: Int): Pair<Float, Float> =
+        if (page in 0 until pageCount) widthsPt[page] to heightsPt[page] else 0f to 0f
+
+    /**
+     * Вставить фото на текущую страницу по центру видимой части (FR-53): ширина 50 % страницы,
+     * высота ≤ 50 %, пропорции сохраняются, фото целиком на странице, поворот 0°, сразу выделено.
+     */
+    fun insertImage(img: EmbeddedImage, bitmap: android.graphics.Bitmap?): ImageAnnotation? {
+        if (!ready) return null
+        val page = currentPage
+        val pw = widthsPt[page]; val ph = heightsPt[page]
+        val (w, h) = PhotoGestures.insertSize(img.widthPx, img.heightPx, pw, ph)
+        val c = visibleCenterPt(page)
+        val (cx, cy) = PhotoGestures.insertCenter(c.x, c.y, w, h, pw, ph)
+        val a = ImageAnnotation(page, cx, cy, w, h, 0f, img)
+        if (bitmap != null) imageCache.put(img, bitmap)
+        opAdd(a)
+        if (tool != Tool.PHOTO) tool = Tool.PHOTO
+        selectImage(a)
+        annotationsChanged()
+        return a
+    }
+
+    fun deleteSelectedImage(): Boolean {
+        val a = selectedImage ?: return false
+        cancelPhotoGesture()
+        if (!opRemove(a)) return false
+        selectImage(null)
+        annotationsChanged()
+        return true
+    }
+
+    /** «На передний план»: в конец списка сеанса (remove + add — один шаг отмены). */
+    fun bringSelectedImageToFront(): Boolean {
+        val a = selectedImage ?: return false
+        val all = annotations.all
+        if (all.lastOrNull() === a) return false
+        cancelPhotoGesture()
+        if (!opRemove(a)) return false
+        opAdd(a)
+        pairTops.add(undoDepth)
+        annotationsChanged()
+        return true
+    }
+
+    /** Повернуть выделенное фото на +90° (доступная альтернатива маркеру поворота). */
+    fun rotateSelectedImage90(): Boolean {
+        val a = selectedImage ?: return false
+        cancelPhotoGesture()
+        val n = a.copy(rotationDeg = PhotoGestures.snap(a.rotationDeg + 90f))
+        if (!opReplace(a, n)) return false
+        onImageSelectionChanged?.invoke(n)
+        annotationsChanged()
+        return true
+    }
+
+    /** Масштабировать выделенное фото (кнопки «Больше/Меньше» для TalkBack). */
+    fun scaleSelectedImage(k: Float): Boolean {
+        val a = selectedImage ?: return false
+        cancelPhotoGesture()
+        val s = maxOf(k, PhotoGestures.minScale(a.widthPt, a.heightPt))
+        val w = a.widthPt * s
+        val n = a.copy(widthPt = w, heightPt = PhotoGestures.heightFor(w, a.image.widthPx, a.image.heightPx))
+        if (!opReplace(a, n)) return false
+        onImageSelectionChanged?.invoke(n)
+        annotationsChanged()
+        return true
+    }
+
+    /** Повёрнутый вектор (u, v) на θ по часовой (Y вниз): (u·cosθ − v·sinθ, u·sinθ + v·cosθ) — math-review-v11 №1. */
+    private fun rot(u: Float, v: Float, deg: Float): Pair<Float, Float> {
+        val t = Math.toRadians(deg.toDouble())
+        val c = kotlin.math.cos(t).toFloat(); val sn = kotlin.math.sin(t).toFloat()
+        return (u * c - v * sn) to (u * sn + v * c)
+    }
+
+    /** Попадание точки (pt) в повёрнутый прямоугольник фото: обратный поворот на −θ (№1). */
+    private fun imageHit(a: ImageAnnotation, x: Float, y: Float, tol: Float): Boolean {
+        val (u, v) = rot(x - a.centerX, y - a.centerY, -a.rotationDeg)
+        return kotlin.math.abs(u) <= a.widthPt / 2f + tol && kotlin.math.abs(v) <= a.heightPt / 2f + tol
+    }
+
+    private val photoHandleTouchPx get() = 24f * density   // зона касания 48 dp (NFR-20)
+    private val photoHandleDrawPx get() = 8f * density
+    private val photoRotateOffsetPx get() = 36f * density
+
+    private enum class PhotoPart { CORNER, ROTATE }
+
+    /** Маркер выделенного фото под пальцем: (часть, x угла pt, y угла pt). */
+    private fun photoHandleAt(sx: Float, sy: Float): Triple<PhotoPart, Float, Float>? {
+        val a = selectedImage ?: return null
+        val b = pageScreenBox(a.pageIndex) ?: return null
+        val s = b.width / widthsPt[a.pageIndex]
+        val hw = a.widthPt / 2f; val hh = a.heightPt / 2f
+        val (rx, ry) = rot(0f, -hh - photoRotateOffsetPx / s, a.rotationDeg)
+        if (hypot(sx - (b.left + (a.centerX + rx) * s), sy - (b.top + (a.centerY + ry) * s)) <= photoHandleTouchPx)
+            return Triple(PhotoPart.ROTATE, a.centerX + rx, a.centerY + ry)
+        for ((u, v) in listOf(-hw to -hh, hw to -hh, hw to hh, -hw to hh)) {
+            val (dx, dy) = rot(u, v, a.rotationDeg)
+            val kx = a.centerX + dx; val ky = a.centerY + dy
+            if (hypot(sx - (b.left + kx * s), sy - (b.top + ky * s)) <= photoHandleTouchPx) return Triple(PhotoPart.CORNER, kx, ky)
+        }
+        return null
+    }
+
+    /** Фото под пальцем (верхнее), на любой видимой странице. */
+    private fun imageAt(sx: Float, sy: Float): ImageAnnotation? {
+        val (page, x, y) = screenToPage(sx, sy) ?: return null
+        val s = pxPerPt(page); if (s <= 0f) return null
+        return annotations.onPage(page).filterIsInstance<ImageAnnotation>().lastOrNull { imageHit(it, x, y, 4f * density / s) }
+    }
+
+    private fun toPagePt(page: Int, sx: Float, sy: Float): PtPoint? {
+        val b = pageScreenBox(page) ?: return null
+        val s = b.width / widthsPt[page]
+        return PtPoint((sx - b.left) / s, (sy - b.top) / s)
+    }
+
+    /** ACTION_DOWN с инструментом PHOTO. true — жест фото начат. */
+    private fun photoDown(sx: Float, sy: Float): Boolean {
+        val h = photoHandleAt(sx, sy)
+        val sel = selectedImage
+        if (h != null && sel != null) {
+            startPhotoGesture(sel, sx, sy)
+            if (h.first == PhotoPart.CORNER) { dragMode = Drag.PHOTO_CORNER; photoCornerX0 = h.second; photoCornerY0 = h.third }
+            else dragMode = Drag.PHOTO_ROTATE
+            return true
+        }
+        val hit = imageAt(sx, sy) ?: return false
+        selectImage(hit)
+        startPhotoGesture(hit, sx, sy)
+        dragMode = Drag.PHOTO_MOVE
+        return true
+    }
+
+    private fun startPhotoGesture(a: ImageAnnotation, sx: Float, sy: Float) {
+        photoStart = a
+        liveImage = a
+        photoRawAngle = a.rotationDeg
+        photoPrevPhi = Float.NaN
+        val p = toPagePt(a.pageIndex, sx, sy) ?: PtPoint(a.centerX, a.centerY)
+        photoPageX0 = p.x; photoPageY0 = p.y
+        parent?.requestDisallowInterceptTouchEvent(true)
+    }
+
+    /** Второй палец на выделенном фото: щипок + поворот (№11, №13). */
+    private fun photoSecondFinger(e: MotionEvent) {
+        val a = liveImage ?: return
+        if (e.pointerCount < 2) return
+        photoStart = a // новый отсчёт масштаба — от текущего вида
+        photoRawAngle = a.rotationDeg
+        photoD0 = PhotoGestures.dist(e.getX(0), e.getY(0), e.getX(1), e.getY(1))
+        photoPrevPhi = PhotoGestures.fingerAngle(e.getX(0), e.getY(0), e.getX(1), e.getY(1))
+        photoMidX0 = (e.getX(0) + e.getX(1)) / 2f; photoMidY0 = (e.getY(0) + e.getY(1)) / 2f
+        dragMode = Drag.PHOTO_TWO
+    }
+
+    private fun onPhotoMove(e: MotionEvent) {
+        if (e.actionMasked != MotionEvent.ACTION_MOVE) return
+        val st = photoStart ?: return
+        val page = st.pageIndex
+        val b = pageScreenBox(page) ?: return
+        val s = b.width / widthsPt[page]
+        val pw = widthsPt[page]; val ph = heightsPt[page]
+        val n: ImageAnnotation = when (dragMode) {
+            Drag.PHOTO_MOVE -> {
+                val p = toPagePt(page, e.x, e.y) ?: return
+                val (cx, cy) = PhotoGestures.clampCenter(st.centerX + p.x - photoPageX0, st.centerY + p.y - photoPageY0, pw, ph)
+                st.copy(centerX = cx, centerY = cy)
+            }
+            Drag.PHOTO_CORNER -> {
+                val p = toPagePt(page, e.x, e.y) ?: return
+                val k = PhotoGestures.cornerScale(st.centerX, st.centerY, photoCornerX0, photoCornerY0, p.x, p.y, st.widthPt, st.heightPt)
+                val w = st.widthPt * k
+                st.copy(widthPt = w, heightPt = PhotoGestures.heightFor(w, st.image.widthPx, st.image.heightPx))
+            }
+            Drag.PHOTO_ROTATE -> {
+                val p = toPagePt(page, e.x, e.y) ?: return
+                photoRawAngle = PhotoGestures.handleAngle(st.centerX, st.centerY, p.x, p.y)
+                st.copy(rotationDeg = PhotoGestures.snap(photoRawAngle))
+            }
+            Drag.PHOTO_TWO -> {
+                if (e.pointerCount < 2) return
+                val x1 = e.getX(0); val y1 = e.getY(0); val x2 = e.getX(1); val y2 = e.getY(1)
+                val d = PhotoGestures.dist(x1, y1, x2, y2)
+                if (d >= 8f * density) { // при |p1−p2| < 8 dp угол не обновляем (№13)
+                    val phi = PhotoGestures.fingerAngle(x1, y1, x2, y2)
+                    if (!photoPrevPhi.isNaN()) photoRawAngle += PhotoGestures.angleDelta(photoPrevPhi, phi)
+                    photoPrevPhi = phi
+                }
+                val k = PhotoGestures.pinchScale(photoD0, d, st.widthPt, st.heightPt)
+                val w = st.widthPt * k
+                val mx = (x1 + x2) / 2f; val my = (y1 + y2) / 2f
+                val (cx, cy) = PhotoGestures.clampCenter(st.centerX + (mx - photoMidX0) / s, st.centerY + (my - photoMidY0) / s, pw, ph)
+                st.copy(centerX = cx, centerY = cy, widthPt = w,
+                    heightPt = PhotoGestures.heightFor(w, st.image.widthPx, st.image.heightPx),
+                    rotationDeg = PhotoGestures.snap(photoRawAngle))
+            }
+            else -> return
+        }
+        liveImage = n
+        invalidate()
+    }
+
+    /** Конец жеста фото: одна замена в сеансе (одна отмена). */
+    private fun commitPhotoGesture() {
+        val live = liveImage; val orig = selectedImage
+        liveImage = null; photoStart = null
+        if (live != null && orig != null && live != orig) {
+            if (opReplace(orig, live)) { onImageSelectionChanged?.invoke(live); annotationsChanged() }
+        } else invalidate()
+    }
+
+    private fun cancelPhotoGesture() {
+        if (liveImage != null || photoStart != null) { liveImage = null; photoStart = null; invalidate() }
+        if (dragMode == Drag.PHOTO_MOVE || dragMode == Drag.PHOTO_CORNER || dragMode == Drag.PHOTO_ROTATE ||
+            dragMode == Drag.PHOTO_TWO || dragMode == Drag.PHOTO_DONE) dragMode = Drag.NONE
+    }
+
+    private val isPhotoDrag: Boolean
+        get() = dragMode == Drag.PHOTO_MOVE || dragMode == Drag.PHOTO_CORNER || dragMode == Drag.PHOTO_ROTATE ||
+            dragMode == Drag.PHOTO_TWO || dragMode == Drag.PHOTO_DONE
+
+    /** Освободить растры фото (onDestroy). */
+    fun releaseImages() { imageCache.shutdown() }
 
     // ================================================================ сброс страниц
 
@@ -823,7 +1184,23 @@ class PdfReaderView(context: Context) : View(context) {
     }
 
     private fun drawPageOverlays(canvas: Canvas, i: Int, b: Box, s: Float, noteMinPx: Float) {
-        val list = annotations.onPage(i)
+        val all = annotations.onPage(i)
+        val images = all.filterIsInstance<ImageAnnotation>()
+        val list = if (images.isEmpty()) all else all.filter { it !is ImageAnnotation }
+        if (images.isNotEmpty()) {
+            // Фото — отдельным проходом под остальными пометками и БЕЗ ночного фильтра:
+            // по D2 PdfRenderer наши фото не рисует никогда, поэтому вид до и после записи одинаков.
+            val save = canvas.save()
+            canvas.clipRect(b.left, b.top, b.right, b.bottom)
+            canvas.translate(b.left, b.top)
+            canvas.scale(s, s)
+            val live = liveImage
+            for (a in images) {
+                val shown = if (live != null && live.nm == a.nm) live else a
+                overlay.drawImage(canvas, shown, imageCache.get(shown.image))
+            }
+            canvas.restoreToCount(save)
+        }
         val stroking = strokePage == i && strokePoints != null
         val noteSizePt = maxOf(NoteAnnotation.ICON_SIZE_PT, noteMinPx / s)
         if (list.isNotEmpty() || stroking) {
@@ -844,6 +1221,16 @@ class PdfReaderView(context: Context) : View(context) {
                 else overlay.drawInk(canvas, penColor, penWidthPt, 1f, strokePath)
             }
             canvas.restoreToCount(save)
+        }
+        selectedNm?.let { nm ->
+            val a = liveImage?.takeIf { it.nm == nm } ?: images.firstOrNull { it.nm == nm }
+            if (a != null && tool == Tool.PHOTO) {
+                val save = canvas.save()
+                canvas.translate(b.left, b.top)
+                canvas.scale(s, s)
+                overlay.drawImageSelection(canvas, a, 2f * density / s, photoHandleDrawPx / s, photoRotateOffsetPx / s)
+                canvas.restoreToCount(save)
+            }
         }
         val hits = searchHits
         val sel = selection
@@ -988,13 +1375,14 @@ class PdfReaderView(context: Context) : View(context) {
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
-            if (!ready) return false
+            if (!ready || isPhotoDrag) return false
             cancelStroke()
             if (mode == ReadingMode.PAGED && flipRaw != 0f) animateFlip(0)
             return true
         }
 
         override fun onScale(d: ScaleGestureDetector): Boolean {
+            if (isPhotoDrag) return true
             val z = clampZoom(vp.zoom * d.scaleFactor, MIN_ZOOM, MAX_ZOOM)
             if (z != vp.zoom) setViewport(zoomTo(z, d.focusX, d.focusY, vp))
             return true
@@ -1039,6 +1427,7 @@ class PdfReaderView(context: Context) : View(context) {
                 lastFocusX = Float.NaN
                 dragMode = Drag.NONE
                 handleHit(e.x, e.y)?.let { dragMode = it; parent?.requestDisallowInterceptTouchEvent(true) }
+                if (dragMode == Drag.NONE && tool == Tool.PHOTO) photoDown(e.x, e.y)
                 if (dragMode == Drag.NONE) when (tool) {
                     Tool.PEN, Tool.HIGHLIGHTER -> screenToPage(e.x, e.y)?.let { (p, x, y) ->
                         dragMode = Drag.STROKE; strokePage = p
@@ -1048,17 +1437,24 @@ class PdfReaderView(context: Context) : View(context) {
                     else -> {}
                 }
             }
-            MotionEvent.ACTION_POINTER_DOWN -> {
+            MotionEvent.ACTION_POINTER_DOWN -> if (dragMode == Drag.PHOTO_MOVE || dragMode == Drag.PHOTO_TWO) {
+                photoSecondFinger(e)
+            } else if (dragMode == Drag.PHOTO_CORNER || dragMode == Drag.PHOTO_ROTATE) {
+                // второй палец во время маркера — игнорируем
+            } else {
                 // Второй палец: рисование/ластик/выделение прерываются — работают масштаб и прокрутка.
                 if (dragMode == Drag.STROKE) cancelStroke()
                 if (dragMode != Drag.NONE) dragMode = Drag.NONE
                 lastFocusX = Float.NaN
             }
-            MotionEvent.ACTION_POINTER_UP -> lastFocusX = Float.NaN
+            MotionEvent.ACTION_POINTER_UP -> {
+                lastFocusX = Float.NaN
+                if (dragMode == Drag.PHOTO_TWO) { commitPhotoGesture(); dragMode = Drag.PHOTO_DONE }
+            }
         }
 
         // Прокрутка двумя пальцами — по смещению «центра» касаний.
-        if (e.pointerCount >= 2 && e.actionMasked == MotionEvent.ACTION_MOVE) {
+        if (e.pointerCount >= 2 && e.actionMasked == MotionEvent.ACTION_MOVE && !isPhotoDrag) {
             var fx = 0f; var fy = 0f
             for (k in 0 until e.pointerCount) { fx += e.getX(k); fy += e.getY(k) }
             fx /= e.pointerCount; fy /= e.pointerCount
@@ -1073,6 +1469,8 @@ class PdfReaderView(context: Context) : View(context) {
                 if (e.actionMasked == MotionEvent.ACTION_MOVE) onSelectionDrag(e.x, e.y)
                 if (dragMode == Drag.SELECT_EXTEND) gestures.onTouchEvent(e) // для onLongPress/ACTION_UP-состояния
             }
+            Drag.PHOTO_MOVE, Drag.PHOTO_CORNER, Drag.PHOTO_ROTATE, Drag.PHOTO_TWO -> onPhotoMove(e)
+            Drag.PHOTO_DONE -> {}
             Drag.NONE -> gestures.onTouchEvent(e)
         }
 
@@ -1083,6 +1481,9 @@ class PdfReaderView(context: Context) : View(context) {
             vt.recycle(); velocity = null
             if (dragMode == Drag.STROKE) {
                 if (e.actionMasked == MotionEvent.ACTION_UP) finishStroke() else cancelStroke()
+            }
+            if (dragMode == Drag.PHOTO_MOVE || dragMode == Drag.PHOTO_CORNER || dragMode == Drag.PHOTO_ROTATE || dragMode == Drag.PHOTO_TWO) {
+                if (e.actionMasked == MotionEvent.ACTION_UP) commitPhotoGesture() else cancelPhotoGesture()
             }
             dragMode = Drag.NONE
             if (mode == ReadingMode.PAGED && flipRaw != 0f) {
@@ -1152,7 +1553,7 @@ class PdfReaderView(context: Context) : View(context) {
         val stroke = if (pts.size == 1) listOf(pts[0], PtPoint(pts[0].x + 0.01f, pts[0].y)) else pts.toList()
         val a = if (tool == Tool.HIGHLIGHTER) InkAnnotation(page, listOf(stroke), highlighterColor, highlighterWidthPt, HIGHLIGHTER_OPACITY)
         else InkAnnotation(page, listOf(stroke), penColor, penWidthPt, 1f)
-        annotations.add(a)
+        opAdd(a)
         annotationsChanged()
     }
 
@@ -1167,9 +1568,10 @@ class PdfReaderView(context: Context) : View(context) {
         if (s <= 0f) return
         val tol = 12f * density / s
         val noteSize = maxOf(NoteAnnotation.ICON_SIZE_PT, 28f * density / s)
-        val victims = annotations.onPage(page).filter { AnnotationGeometry.hits(it, x, y, tol, noteSize) }
+        // Фото ластиком не стираются — для них кнопка «Удалить» (FR-54).
+        val victims = annotations.onPage(page).filter { it !is ImageAnnotation && AnnotationGeometry.hits(it, x, y, tol, noteSize) }
         if (victims.isEmpty()) return
-        for (v in victims) annotations.remove(v)
+        for (v in victims) opRemove(v)
         annotationsChanged()
     }
 
@@ -1191,6 +1593,10 @@ class PdfReaderView(context: Context) : View(context) {
     /** Тап без инструмента: выделение → заметка → поле формы → ссылка → панели. */
     private fun handleTap(sx: Float, sy: Float) {
         if (selection != null) { clearSelection(); return }
+        if (tool == Tool.PHOTO) {
+            // касание вне фото снимает выделение (касание по фото выделяет его уже в ACTION_DOWN)
+            if (imageAt(sx, sy) == null && selectedNm != null) { selectImage(null); return }
+        }
         noteAt(sx, sy)?.let { onNoteTapped?.invoke(it); return }
         if (tool != Tool.NONE) { onSingleTap?.invoke(); return }
         val hit = screenToPage(sx, sy)

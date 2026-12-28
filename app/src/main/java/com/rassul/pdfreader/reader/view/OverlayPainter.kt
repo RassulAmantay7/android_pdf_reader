@@ -8,6 +8,8 @@ import android.graphics.Path
 import android.graphics.RectF
 import com.rassul.pdfreader.core.annot.Annotation
 import com.rassul.pdfreader.core.annot.HighlightAnnotation
+import com.rassul.pdfreader.core.annot.ImageAnnotation
+import android.graphics.Bitmap
 import com.rassul.pdfreader.core.annot.InkAnnotation
 import com.rassul.pdfreader.core.annot.NoteAnnotation
 import com.rassul.pdfreader.core.annot.PtPoint
@@ -83,8 +85,61 @@ internal class OverlayPainter {
                 fillPaint.blendMode = null
             }
             is NoteAnnotation -> drawNoteIcon(c, a.at.x, a.at.y, noteSizePt, a.color)
-            is com.rassul.pdfreader.core.annot.ImageAnnotation -> Unit // v1.1: агент APP
+            is ImageAnnotation -> Unit // фото рисуются отдельным проходом drawImage (без ночного фильтра)
         }
+    }
+
+    private val imagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val imgMatrix = android.graphics.Matrix()
+
+    /**
+     * Фото (v1.1). Холст в координатах страницы. Геометрия — docs/math-review-v11.md №1:
+     * центр (cx, cy), размеры w×h, поворот θ по часовой (Y вниз) — это ровно Canvas.rotate(θ)
+     * вокруг центра. Растр растягивается в прямоугольник [−w/2, w/2]×[−h/2, h/2] (ЛВ растра → ЛВ фото, №5–6).
+     * bitmap == null — растр ещё декодируется: серая заглушка.
+     */
+    fun drawImage(c: Canvas, a: ImageAnnotation, bitmap: Bitmap?) {
+        val save = c.save()
+        c.translate(a.centerX, a.centerY)
+        c.rotate(a.rotationDeg)
+        tmpRect.set(-a.widthPt / 2f, -a.heightPt / 2f, a.widthPt / 2f, a.heightPt / 2f)
+        if (bitmap != null && !bitmap.isRecycled) {
+            imgMatrix.setRectToRect(RectF(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat()), tmpRect, android.graphics.Matrix.ScaleToFit.FILL)
+            imagePaint.alpha = (255 * a.opacity.coerceIn(0f, 1f)).toInt()
+            c.drawBitmap(bitmap, imgMatrix, imagePaint)
+        } else {
+            fillPaint.color = 0x33808080
+            fillPaint.blendMode = null
+            c.drawRect(tmpRect, fillPaint)
+        }
+        c.restoreToCount(save)
+    }
+
+    /**
+     * Рамка выделенного фото с маркерами (координаты страницы; размеры маркеров — в пунктах,
+     * пересчитанных из dp вызывающим). Маркеры: 4 угла + круг поворота над верхней стороной.
+     */
+    fun drawImageSelection(c: Canvas, a: ImageAnnotation, strokePt: Float, handlePt: Float, rotateOffsetPt: Float) {
+        val save = c.save()
+        c.translate(a.centerX, a.centerY)
+        c.rotate(a.rotationDeg)
+        val hw = a.widthPt / 2f; val hh = a.heightPt / 2f
+        framePaint.color = HANDLE_COLOR
+        framePaint.strokeWidth = strokePt
+        c.drawRect(-hw, -hh, hw, hh, framePaint)
+        c.drawLine(0f, -hh, 0f, -hh - rotateOffsetPt, framePaint)
+        fillPaint.blendMode = null
+        for ((x, y) in listOf(-hw to -hh, hw to -hh, hw to hh, -hw to hh)) {
+            fillPaint.color = 0xFFFFFFFF.toInt(); c.drawCircle(x, y, handlePt, fillPaint)
+            c.drawCircle(x, y, handlePt, framePaint)
+        }
+        fillPaint.color = HANDLE_COLOR
+        c.drawCircle(0f, -hh - rotateOffsetPt, handlePt * 1.1f, fillPaint)
+        framePaint.color = 0xFFFFFFFF.toInt()
+        framePaint.strokeWidth = strokePt * 0.8f
+        c.drawCircle(0f, -hh - rotateOffsetPt, handlePt * 0.55f, framePaint)
+        c.restoreToCount(save)
     }
 
     /** Значок-стикер: квадрат со скруглением, загнутый уголок и три «строки». */

@@ -4,9 +4,9 @@ import android.app.Dialog
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import com.rassul.pdfreader.core.annot.ImageAnnotation
 import com.rassul.pdfreader.reader.ReaderActivity
 import com.rassul.pdfreader.reader.Tool
 import com.rassul.pdfreader.ui.Icon
@@ -43,6 +43,13 @@ internal class AnnotToolbar(private val a: ReaderActivity) {
     private val colorDot: ColorDotView
     private val undoBtn: View
     private val redoBtn: View
+    private val photoRow: View
+    private val photoDelete: View
+    private val photoFront: View
+    private val photoRotate: View
+    private val photoBigger: View
+    private val photoSmaller: View
+    private val photoHint: View
     private var updating = false
 
     init {
@@ -53,7 +60,11 @@ internal class AnnotToolbar(private val a: ReaderActivity) {
         }
         fun tool(t: Tool, icon: Icon, desc: String) {
             val ti = Ui.toggleIconButton(a, icon, desc) { checked ->
-                if (!updating) select(if (checked) t else Tool.NONE)
+                if (!updating) {
+                    select(if (checked) t else Tool.NONE)
+                    // «Фото»: сразу выбор источника; отмена оставляет инструмент — можно править имеющиеся фото
+                    if (checked && t == Tool.PHOTO && a.view.annotations.all.none { it is ImageAnnotation }) a.showPhotoSourceSheet()
+                }
             }
             tools += t to ti
             row.addView(ti.view)
@@ -62,6 +73,7 @@ internal class AnnotToolbar(private val a: ReaderActivity) {
         tool(Tool.HIGHLIGHTER, Icon.HIGHLIGHTER, "Маркер")
         tool(Tool.ERASER, Icon.ERASER, "Ластик")
         tool(Tool.NOTE, Icon.NOTE, "Заметка")
+        tool(Tool.PHOTO, Icon.IMAGE, "Фото")
         colorDot = ColorDotView(a, Ui.dp(a, 48), Ui.colors.outline).apply {
             contentDescription = "Цвет и толщина"
             isClickable = true
@@ -83,9 +95,39 @@ internal class AnnotToolbar(private val a: ReaderActivity) {
             elevation = Ui.dp(a, 6).toFloat()
             addView(row)
         }
-        // центрируем панель по горизонтали
-        view = FrameLayout(a).apply {
-            addView(scroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL))
+        // v1.1: ряд действий с фото (виден с инструментом «Фото»), над основной панелью
+        val prow = LinearLayout(a).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(Ui.dp(a, 6), Ui.dp(a, 2), Ui.dp(a, 6), Ui.dp(a, 2))
+        }
+        prow.addView(Ui.iconButton(a, Icon.ADD, "Добавить фото") { a.showPhotoSourceSheet() })
+        prow.addView(divider())
+        photoDelete = Ui.iconButton(a, Icon.DELETE, "Удалить фото") { if (a.view.deleteSelectedImage()) a.onAnnotationsEdited() }
+        photoFront = Ui.iconButton(a, Icon.LAYER_UP, "На передний план") { if (a.view.bringSelectedImageToFront()) a.onAnnotationsEdited() }
+        photoRotate = Ui.iconButton(a, Icon.ROTATE, "Повернуть на 90°") { if (a.view.rotateSelectedImage90()) a.onAnnotationsEdited() }
+        photoBigger = Ui.iconButton(a, Icon.ZOOM_IN, "Увеличить фото") { if (a.view.scaleSelectedImage(1.1f)) a.onAnnotationsEdited() }
+        photoSmaller = Ui.iconButton(a, Icon.ZOOM_OUT, "Уменьшить фото") { if (a.view.scaleSelectedImage(1f / 1.1f)) a.onAnnotationsEdited() }
+        for (b in listOf(photoDelete, photoFront, photoRotate, photoBigger, photoSmaller)) prow.addView(b)
+        photoHint = Ui.label(a, "Коснитесь фото, чтобы выделить").apply { setPadding(Ui.dp(a, 8), 0, Ui.dp(a, 8), 0) }
+        prow.addView(photoHint)
+        photoRow = HorizontalScrollView(a).apply {
+            isHorizontalScrollBarEnabled = false
+            background = Ui.panelBackground(a, 28f)
+            elevation = Ui.dp(a, 6).toFloat()
+            addView(prow)
+            visibility = View.GONE
+        }
+        // центрируем панели по горизонтали
+        view = LinearLayout(a).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(photoRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = Ui.dp(a, 8); gravity = Gravity.CENTER_HORIZONTAL
+            })
+            addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            })
             visibility = View.GONE
         }
         refresh()
@@ -109,6 +151,18 @@ internal class AnnotToolbar(private val a: ReaderActivity) {
         updating = true
         try { for ((tt, ti) in tools) if (ti.checked != (tt == t)) ti.checked = (tt == t) } finally { updating = false }
         colorDot.color = if (t == Tool.HIGHLIGHTER) a.view.highlighterColor else a.view.penColor
+        val ann = a.view.annotations
+        setEnabled(undoBtn, ann.canUndo)
+        setEnabled(redoBtn, ann.canRedo)
+        photoRow.visibility = if (t == Tool.PHOTO) View.VISIBLE else View.GONE
+        onImageSelection(a.view.selectedImage)
+    }
+
+    /** Выделение фото изменилось: включить/выключить кнопки действий. */
+    fun onImageSelection(sel: ImageAnnotation?) {
+        val on = sel != null
+        for (b in listOf(photoDelete, photoFront, photoRotate, photoBigger, photoSmaller)) b.visibility = if (on) View.VISIBLE else View.GONE
+        photoHint.visibility = if (on) View.GONE else View.VISIBLE
         val ann = a.view.annotations
         setEnabled(undoBtn, ann.canUndo)
         setEnabled(redoBtn, ann.canRedo)
