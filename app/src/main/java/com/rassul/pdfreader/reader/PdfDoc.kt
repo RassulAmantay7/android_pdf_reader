@@ -9,6 +9,8 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.util.SizeF
+import com.rassul.pdfreader.core.annot.Annotation
+import com.rassul.pdfreader.core.pdf.PdfOwnAnnotations
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
@@ -43,43 +45,71 @@ class PdfDoc private constructor(
         fun open(context: Context, uri: Uri, password: String?): PdfDoc {
             val cr = context.contentResolver
             val name = queryDisplayName(context, uri)
-            var pfd = try {
-                cr.openFileDescriptor(uri, "r")
-            } catch (e: SecurityException) {
-                throw IOException("Нет доступа к файлу", e)
-            } catch (e: IllegalArgumentException) {
-                throw IOException("Неверный адрес файла", e)
-            } ?: throw IOException("Не удалось открыть файл")
+            // D1 (docs/plan.md §9.1): снимок файла при открытии. PdfRenderer и запись работают со
+            // снимком, а не с дескриптором оригинала — перезапись оригинала не мешает отрисовке.
+            val dir = File(context.cacheDir, "session").apply { mkdirs() }
+            cleanupOld(dir)
+            val id = "${System.currentTimeMillis()}-${Integer.toHexString(System.identityHashCode(uri) xor (Math.random() * 1e9).toInt())}"
+            val snap = File(dir, "$id.pdf")
+            try {
+                val input = try { cr.openInputStream(uri) } catch (e: SecurityException) {
+                    throw IOException("Нет доступа к файлу", e)
+                } catch (e: IllegalArgumentException) {
+                    throw IOException("Неверный адрес файла", e)
+                } ?: throw IOException("Не удалось открыть файл")
+                input.use { inp -> FileOutputStream(snap).use { out -> inp.copyTo(out, 1 shl 16) } }
+            } catch (e: Throwable) { snap.delete(); throw e }
+            val origSize = snap.length()
 
-            // PdfRenderer требует файловый дескриптор с произвольным доступом (seekable).
-            // Некоторые провайдеры отдают канал (pipe) — statSize у него < 0. Тогда копируем
-            // во временный файл в cacheDir.
-            var temp: File? = null
-            if (pfd.statSize < 0) {
-                temp = File.createTempFile("open_", ".pdf", context.cacheDir)
-                ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
-                    FileOutputStream(temp).use { out -> input.copyTo(out) }
+            // D2: наши пометки (в т. ч. фото прошлых сеансов) читаем в сеанс, а PdfRenderer показывает
+            // снимок без них (strip) — их рисует наш слой, и их можно править. Если разобрать файл
+            // не удалось (зашифрован, слишком большой, ошибка ядра) — показываем снимок как есть,
+            // и запись идёт по пути v1 (только добавление новых пометок), чтобы не потерять чужое.
+            var initial: List<Annotation> = emptyList()
+            var shownFile = snap
+            var stripped = false
+            if (password == null && origSize in 1..(Runtime.getRuntime().maxMemory() / 4)) {
+                try {
+                    val bytes = snap.readBytes()
+                    val own = PdfOwnAnnotations.read(bytes)
+                    val view = if (own.isEmpty()) bytes else PdfOwnAnnotations.strip(bytes)
+                    if (view !== bytes) {
+                        val vf = File(dir, "$id-view.pdf")
+                        vf.writeBytes(view)
+                        shownFile = vf
+                    }
+                    initial = own
+                    stripped = true
+                } catch (_: Throwable) {
+                    // NotImplementedError на заглушках ядра, PdfFormatException, OOM — работаем как v1.
+                    initial = emptyList(); stripped = false
+                    if (shownFile !== snap) { shownFile.delete(); shownFile = snap }
                 }
-                pfd = ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY)
             }
 
+            val pfd = try { ParcelFileDescriptor.open(shownFile, ParcelFileDescriptor.MODE_READ_ONLY) }
+                catch (e: Exception) { snap.delete(); if (shownFile !== snap) shownFile.delete(); throw IOException("Не удалось открыть файл", e) }
             val renderer = try {
                 if (password == null) PdfRenderer(pfd)
                 else PdfRenderer(pfd, LoadParams.Builder().setPassword(password).build())
             } catch (e: SecurityException) {
                 // Документация PdfRenderer: «SecurityException — if the file requires a password
                 // or the security scheme is not supported».
-                closeQuietly(pfd); temp?.delete()
+                closeQuietly(pfd); snap.delete(); if (shownFile !== snap) shownFile.delete()
                 throw PasswordRequiredException(wrongPassword = password != null)
             } catch (e: IOException) {
-                closeQuietly(pfd); temp?.delete(); throw e
+                closeQuietly(pfd); snap.delete(); if (shownFile !== snap) shownFile.delete(); throw e
             } catch (e: Exception) {
-                closeQuietly(pfd); temp?.delete()
+                closeQuietly(pfd); snap.delete(); if (shownFile !== snap) shownFile.delete()
                 throw IOException("Файл повреждён или не является PDF", e)
             }
             // С этого момента pfd принадлежит renderer: «This class takes ownership of the passed
             // in file descriptor and is responsible for closing it when the renderer is closed.»
-            val doc = PdfDoc(renderer, temp, uri, name)
+            val doc = PdfDoc(renderer, if (shownFile !== snap) shownFile else null, uri, name)
+            doc.snapshot = snap
+            doc.initialAnnotations = initial
+            doc.ownStripped = stripped
+            doc.encrypted = password != null
             try {
                 doc.init()
             } catch (e: Exception) {
@@ -87,6 +117,12 @@ class PdfDoc private constructor(
                 throw if (e is IOException) e else IOException("Файл повреждён или не является PDF", e)
             }
             return doc
+        }
+
+        /** Удалить забытые снимки прошлых запусков (старше суток). */
+        private fun cleanupOld(dir: File) {
+            val limit = System.currentTimeMillis() - 24L * 3600 * 1000
+            try { dir.listFiles()?.forEach { if (it.lastModified() < limit) it.delete() } } catch (_: Exception) { }
         }
 
         private fun queryDisplayName(context: Context, uri: Uri): String {
@@ -199,15 +235,65 @@ class PdfDoc private constructor(
         }
     }
 
-    /** true, если через applyEdit были изменения форм, ещё не сохранённые. */
-    @Volatile var formsModified: Boolean = false
+    /** Число правок форм через applyEdit за сеанс и число на момент последнего сохранения. */
+    @Volatile var formEdits: Int = 0
+        private set
+    @Volatile private var savedFormEdits: Int = 0
+
+    /**
+     * true, если через applyEdit были изменения форм, ещё не сохранённые.
+     * Присваивание true регистрирует новую правку (так это делает FormController).
+     */
+    var formsModified: Boolean
+        get() = formEdits != savedFormEdits
+        set(v) { if (v) formEdits++ else savedFormEdits = formEdits }
+
+    /** Формы правились за сеанс (тогда база для записи — PdfRenderer.write, а не снимок). */
+    val formsEverModified: Boolean get() = formEdits > 0
+
+    /** Отметить, что правки форм до номера [edits] записаны в файл. */
+    fun markFormsSaved(edits: Int) { savedFormEdits = edits }
+
+    // ---------------------------------------------------------------- v1.1: снимок (D1/D2)
+
+    /** Снимок исходного файла при открытии (cacheDir/session). База для записи изменений. */
+    lateinit var snapshot: File
+        private set
+    /** Наши пометки, прочитанные из файла при открытии (PdfOwnAnnotations.read). */
+    var initialAnnotations: List<Annotation> = emptyList()
+        private set
+    /**
+     * true — PdfRenderer показывает снимок без наших пометок (strip), они в сеансе; запись — через
+     * PdfAnnotationSync.sync. false — разобрать не удалось: показываем как есть, пишем по-старому (append).
+     */
+    var ownStripped: Boolean = false
+        private set
+    /** Открыт с паролем. */
+    var encrypted: Boolean = false
+        private set
+
+    private var snapshotPins = 0
+
+    /** Не удалять снимок до releaseSnapshot (фоновая запись/экспорт могут пережить close). */
+    fun acquireSnapshot(): File = synchronized(pinLock) { snapshotPins++; snapshot }
+
+    fun releaseSnapshot() {
+        synchronized(pinLock) {
+            snapshotPins--
+            if (snapshotPins <= 0 && closed) snapshot.delete()
+        }
+    }
+
+    private val pinLock = Any()
 
     /** Записать текущее состояние документа (включая правки форм) в pfd через PdfRenderer.write. Звать с worker. */
-    fun writeTo(pfd: ParcelFileDescriptor) {
+    fun writeTo(pfd: ParcelFileDescriptor) = writeTo(pfd, false)
+
+    /** То же; removePassword=true — копия без пароля (FR-47.1). */
+    fun writeTo(pfd: ParcelFileDescriptor, removePassword: Boolean) {
         synchronized(lock) {
             check(!closed) { "Документ закрыт" }
-            // write(destination, removePasswordProtection = false): пароль (если был) сохраняется.
-            renderer.write(pfd, false)
+            renderer.write(pfd, removePassword)
         }
     }
 
@@ -223,5 +309,6 @@ class PdfDoc private constructor(
             try { renderer.close() } catch (_: Exception) {}
         }
         tempFile?.delete()
+        synchronized(pinLock) { if (snapshotPins <= 0 && ::snapshot.isInitialized) snapshot.delete() }
     }
 }

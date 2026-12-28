@@ -76,6 +76,8 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refresh()
+        // FR-43: «Изменения сохранены в «<имя>»» после выхода из документа
+        com.rassul.pdfreader.reader.ReaderNotice.take()?.let { msg -> window.decorView.post { Ui.toast(this, msg) } }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

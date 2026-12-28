@@ -28,7 +28,15 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import com.rassul.pdfreader.core.annot.Annotation
+import com.rassul.pdfreader.core.annot.ImageAnnotation
 import com.rassul.pdfreader.core.annot.NoteAnnotation
+import com.rassul.pdfreader.export.ExportController
+import com.rassul.pdfreader.photo.PhotoException
+import com.rassul.pdfreader.photo.PhotoPrep
+import com.rassul.pdfreader.provider.FilesProvider
+import android.content.ClipData
+import android.provider.MediaStore
 import com.rassul.pdfreader.data.Bookmark
 import com.rassul.pdfreader.data.BookmarkStore
 import com.rassul.pdfreader.data.PositionStore
@@ -50,6 +58,7 @@ import com.rassul.pdfreader.ui.Icon
 import com.rassul.pdfreader.ui.SheetItem
 import com.rassul.pdfreader.ui.TopBar
 import com.rassul.pdfreader.ui.Ui
+import java.io.File
 import java.io.FileNotFoundException
 import java.util.concurrent.Callable
 import java.util.concurrent.RejectedExecutionException
@@ -63,9 +72,14 @@ class ReaderActivity : Activity() {
     companion object {
         /** Интент для открытия документа из главного экрана. */
         fun intent(context: Context, uri: Uri): Intent =
-            Intent(context, ReaderActivity::class.java).setAction(Intent.ACTION_VIEW).setData(uri)
+            Intent(context, ReaderActivity::class.java).setAction(Intent.ACTION_VIEW).setData(uri).putExtra(EXTRA_FROM_HOME, true)
+
+        /** Открыт с главного экрана: сообщение после выхода показывает он (FR-43). */
+        private const val EXTRA_FROM_HOME = "com.rassul.pdfreader.FROM_HOME"
 
         private const val SAVE_POSITION_DELAY_MS = 1500L
+        private const val REQ_PICK_IMAGE = 4201
+        private const val REQ_CAPTURE = 4202
         private const val THUMB_WIDTH = 300
     }
 
@@ -86,7 +100,8 @@ class ReaderActivity : Activity() {
     private lateinit var thumbs: ThumbnailStore
     private lateinit var bookmarks: BookmarkStore
     private lateinit var positions: PositionStore
-    private lateinit var drafts: DraftStore
+    internal lateinit var drafts: DraftStore
+        private set
 
     private lateinit var root: FrameLayout
     private lateinit var topContainer: LinearLayout
@@ -103,11 +118,21 @@ class ReaderActivity : Activity() {
     private lateinit var loadingOverlay: View
     private lateinit var busyOverlay: FrameLayout
     private lateinit var busyText: TextView
+    private lateinit var busyCancel: View
+    private var busyCancelAction: (() -> Unit)? = null
     private lateinit var errorOverlay: LinearLayout
 
     private lateinit var forms: FormController
     private lateinit var outline: OutlineController
-    private lateinit var saver: SaveController
+    internal lateinit var saver: SaveController
+        private set
+    private lateinit var export: ExportController
+    private lateinit var backups: com.rassul.pdfreader.reader.screen.BackupController
+    /** Открыт свой системный экран (галерея, камера, «Поделиться», выбор места) — не автосохранять (FR-44б). */
+    private var systemUiOpen = false
+    /** Ожидаемый файл снимка камеры (cacheDir/camera). */
+    private var cameraFile: File? = null
+    private var readOnlyBannerShown = false
 
     private var openGen = 0
     private var panelsVisible = true
@@ -152,9 +177,42 @@ class ReaderActivity : Activity() {
         saveDraft()
     }
 
+    /**
+     * FR-44: уход в фон — автосохранение. Не при смене конфигурации (а) и не пока открыт свой
+     * системный экран (б): галерея, камера, «Поделиться», выбор места сохранения.
+     */
+    override fun onStop() {
+        super.onStop()
+        if (isChangingConfigurations || systemUiOpen || isFinishing || discardOnExit) return
+        if (::saver.isInitialized && doc != null) saver.background()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        systemUiOpen = false
+        if (::saver.isInitialized) {
+            saver.pendingBackgroundError?.let { msg ->
+                saver.pendingBackgroundError = null
+                Ui.showChoice(this, "Не удалось сохранить изменения", msg, listOf("OK" to {}))
+            }
+        }
+    }
+
+    /** Запуск своего системного экрана: на время — без автосохранения в onStop (FR-44б). */
+    internal fun startSystemUi(i: Intent) { systemUiOpen = true; try { startActivity(i) } catch (e: Exception) { systemUiOpen = false; throw e } }
+
+    @Suppress("DEPRECATION")
+    internal fun startSystemUiForResult(i: Intent, req: Int) {
+        systemUiOpen = true
+        try { startActivityForResult(i, req) } catch (e: Exception) { systemUiOpen = false; throw e }
+    }
+
     override fun onDestroy() {
         openGen++
         if (::search.isInitialized) search.cancel()
+        if (::export.isInitialized) export.shutdown()
+        try { view.releaseImages() } catch (_: Throwable) { }
+        cameraFile?.delete(); cameraFile = null
         passwordDialog?.dismiss()
         backCallback?.let { try { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) } catch (_: Exception) { } }
         val d = doc
@@ -181,8 +239,18 @@ class ReaderActivity : Activity() {
     @Deprecated("startActivityForResult — без androidx")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == SaveController.REQ_CREATE_COPY) {
-            saver.onCopyTarget(if (resultCode == RESULT_OK) data?.data else null, data?.flags ?: 0)
+        systemUiOpen = false
+        when (requestCode) {
+            SaveController.REQ_CREATE_COPY -> saver.onCopyTarget(if (resultCode == RESULT_OK) data?.data else null, data?.flags ?: 0)
+            com.rassul.pdfreader.reader.screen.BackupController.REQ_SAVE_BACKUP -> backups.onSaveTarget(if (resultCode == RESULT_OK) data?.data else null)
+            ExportController.REQ_CREATE_FLAT -> export.onFlatTarget(if (resultCode == RESULT_OK) data?.data else null)
+            REQ_PICK_IMAGE -> { val u = data?.data; if (resultCode == RESULT_OK && u != null) insertPhoto(u, null) }
+            REQ_CAPTURE -> {
+                val f = cameraFile; cameraFile = null
+                if (f != null) {
+                    if (resultCode == RESULT_OK && f.length() > 0) insertPhoto(FilesProvider.uriFor(this, f), f) else f.delete()
+                }
+            }
         }
     }
 
@@ -196,27 +264,28 @@ class ReaderActivity : Activity() {
         } catch (_: Exception) { }
     }
 
-    /** Назад: выделение → поиск → режим пометок → «Сохранить изменения?» → выход. */
+    /** Назад: выделение → поиск → режим пометок → автосохранение и выход (FR-43, без вопроса). */
     internal fun handleBack() {
         if (::selection.isInitialized && selection.visible) { selection.hide(); view.clearSelection(); return }
         if (::search.isInitialized && search.active) { search.close(); return }
         if (editMode) { setEditMode(false); return }
         if (doc == null) { finish(); return }
-        if (saver.busy) { Ui.toast(this, "Идёт сохранение…"); return }
-        if (isDirty()) {
-            Ui.showChoice(this, "Сохранить изменения?",
-                "В документе есть несохранённые пометки или заполненные поля.",
-                listOf(
-                    "Не сохранять" to { discardChangesAndFinish() },
-                    "Отмена" to {},
-                    "Сохранить…" to { saver.start(finishAfter = true) },
-                ))
-            return
+        if (isDirty() || saver.busy) { saver.start(finishAfter = true); return }
+        finish()
+    }
+
+    /** Выход после записи; message — сообщение на главном экране (FR-43). */
+    internal fun finishAfterSave(message: String?) {
+        discardOnExit = true
+        hideBusy()
+        if (message != null) {
+            if (intent?.getBooleanExtra(EXTRA_FROM_HOME, false) == true) ReaderNotice.post(message)
+            else android.widget.Toast.makeText(applicationContext, message, android.widget.Toast.LENGTH_LONG).show()
         }
         finish()
     }
 
-    private fun discardChangesAndFinish() {
+    internal fun discardChangesAndFinish() {
         discardOnExit = true
         val key = docKey()
         if (key != null) bg.runIo { drafts.delete(key) }
@@ -322,6 +391,7 @@ class ReaderActivity : Activity() {
         root.addView(loadingOverlay, matchParent())
 
         busyText = Ui.body(this, "", secondary = false)
+        busyCancel = Ui.button(this, "Отмена", primary = false) { busyCancelAction?.invoke() }.apply { visibility = View.GONE }
         busyOverlay = FrameLayout(this).apply {
             setBackgroundColor(c.scrim)
             isClickable = true
@@ -337,6 +407,9 @@ class ReaderActivity : Activity() {
                     marginEnd = Ui.dp(this@ReaderActivity, 16)
                 })
                 addView(busyText)
+                addView(busyCancel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = Ui.dp(this@ReaderActivity, 12)
+                })
             }
             addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         }
@@ -348,6 +421,8 @@ class ReaderActivity : Activity() {
         forms = FormController(this)
         outline = OutlineController(this)
         saver = SaveController(this)
+        export = ExportController(this)
+        backups = com.rassul.pdfreader.reader.screen.BackupController(this)
 
         wireView()
         applyInsets()
@@ -418,6 +493,7 @@ class ReaderActivity : Activity() {
             else forms.onWidgetTapped(page, widget)
         }
         view.onExternalLink = { uri -> confirmExternalLink(uri) }
+        view.onImageSelectionChanged = { sel -> annotBar.onImageSelection(sel) }
     }
 
     private fun setPanelsVisible(show: Boolean) {
@@ -576,6 +652,10 @@ class ReaderActivity : Activity() {
         view.mode = settings.readingMode
         view.nightMode = settings.nightPages
         view.setDocument(d)
+        // D2: наши пометки и фото из файла — исходное состояние сеанса (без истории отмены).
+        saver.reset(d)
+        view.loadInitial(d.initialAnnotations)
+        readOnlyBannerShown = false
 
         val key = d.uri.toString()
         val count = d.pageCount
@@ -594,7 +674,7 @@ class ReaderActivity : Activity() {
     }
 
     /** Переоткрыть документ (после сохранения) с сохранением позиции. */
-    private fun reopen(uri: Uri) {
+    internal fun reopen(uri: Uri) {
         val pos = try { if (doc != null) view.currentPosition() else null } catch (_: Throwable) { null }
         val old = doc
         doc = null
@@ -677,29 +757,36 @@ class ReaderActivity : Activity() {
         } catch (_: Throwable) { }
     }
 
+    /** Черновик (FR-49): полное состояние сеанса, если есть несохранённые изменения пометок. */
     private fun saveDraft() {
-        val key = docKey() ?: return
+        val d = doc ?: return
         if (discardOnExit) return
-        val items = view.annotations.all
+        val key = d.uri.toString()
+        if (!saver.annotsDirty()) { if (!saver.busy) bg.runIo { try { drafts.delete(key) } catch (_: Throwable) { } }; return }
+        saveDraftNow(view.annotations.all)
+    }
+
+    internal fun saveDraftNow(items: List<Annotation>) {
+        val key = docKey() ?: return
         bg.runIo { try { drafts.save(key, items) } catch (_: Throwable) { } }
     }
 
     private fun offerDraft(d: PdfDoc) {
         val key = d.uri.toString()
         bg.runIo {
+            if (!drafts.exists(key)) return@runIo
             val items = try { drafts.load(key) } catch (_: Throwable) { emptyList() }
-            if (items.isEmpty()) return@runIo
             bg.ui {
-                if (doc !== d || !view.annotations.isEmpty) return@ui
-                Ui.showChoice(this, "Восстановить пометки?",
-                    "С прошлого раза остались несохранённые пометки (${items.size} шт.).",
+                if (doc !== d) return@ui
+                Ui.showChoice(this, "Восстановить несохранённые изменения?",
+                    "С прошлого раза остались изменения, которые не успели записаться в файл.",
                     listOf(
                         "Удалить" to { bg.runIo { drafts.delete(key) } },
                         "Восстановить" to {
                             if (doc === d) {
                                 val n = d.pageCount
-                                items.filter { it.pageIndex in 0 until n }.forEach { view.annotations.add(it) }
-                                view.invalidate()
+                                // черновик v2 — полное состояние: заменяет содержимое сеанса
+                                view.replaceAll(items.filter { it.pageIndex in 0 until n })
                                 onAnnotationsEdited()
                             }
                         },
@@ -728,10 +815,16 @@ class ReaderActivity : Activity() {
         bookmarkOff.visibility = if (has) View.GONE else View.VISIBLE
     }
 
-    internal fun isDirty(): Boolean = !view.annotations.isEmpty || doc?.formsModified == true
+    internal fun isDirty(): Boolean { val d = doc ?: return false; return saver.isDirty(d) }
 
     internal fun updateDirty() {
-        saveAction.visibility = if (doc != null && isDirty()) View.VISIBLE else View.GONE
+        val dirty = doc != null && isDirty()
+        saveAction.visibility = if (dirty) View.VISIBLE else View.GONE
+        // FR-47а: файл только для чтения — один раз за сеанс неблокирующая плашка
+        if (dirty && !canWrite && !readOnlyBannerShown) {
+            readOnlyBannerShown = true
+            Ui.toast(this, "Файл открыт только для чтения. Изменения можно будет сохранить копией при выходе")
+        }
     }
 
     /** Пометки изменились (добавление, ластик, отмена/повтор, маркер). */
@@ -742,12 +835,93 @@ class ReaderActivity : Activity() {
 
     internal fun showBusy(text: String) {
         busyText.text = text
+        busyCancelAction = null
+        busyCancel.visibility = View.GONE
         busyOverlay.visibility = View.VISIBLE
         busyOverlay.bringToFront()
     }
 
+    /** Длительная операция с кнопкой «Отмена» (экспорт, FR-58). */
+    internal fun showProgress(text: String, onCancel: () -> Unit) {
+        showBusy(text)
+        busyCancelAction = onCancel
+        busyCancel.visibility = View.VISIBLE
+    }
+
+    internal fun setProgressText(text: String) { busyText.text = text }
+
     internal fun hideBusy() {
         busyOverlay.visibility = View.GONE
+        busyCancelAction = null
+        busyCancel.visibility = View.GONE
+    }
+
+    // ------------------------------------------------------------------ фото (FR-51…FR-53)
+
+    /** Лист «Из галереи / Сделать снимок». */
+    internal fun showPhotoSourceSheet() {
+        if (doc == null) return
+        var dlg: Dialog? = null
+        dlg = Ui.showListSheet(this, "Фото на странице", listOf(
+            SheetItem("Из галереи", icon = Icon.IMAGE) { dlg?.dismiss(); pickFromGallery() },
+            SheetItem("Сделать снимок", icon = Icon.CAMERA) { dlg?.dismiss(); takePhoto() },
+        ))
+    }
+
+    private fun pickFromGallery() {
+        // Системный Photo Picker — без разрешений READ_MEDIA_IMAGES (A-9), одно изображение.
+        val i = Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*")
+        try { startSystemUiForResult(i, REQ_PICK_IMAGE) }
+        catch (_: ActivityNotFoundException) { Ui.toast(this, "Не найдено приложение для выбора фото") }
+    }
+
+    private fun takePhoto() {
+        // ACTION_IMAGE_CAPTURE с EXTRA_OUTPUT на свой провайдер; разрешение CAMERA НЕ объявляется (FR-51).
+        val f = try {
+            File(FilesProvider.cameraDir(this), "shot-${System.currentTimeMillis()}.jpg").also { it.createNewFile() }
+        } catch (_: Exception) { Ui.toast(this, "Не удалось подготовить снимок"); return }
+        val uri = FilesProvider.uriFor(this, f)
+        val i = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+            .putExtra(MediaStore.EXTRA_OUTPUT, uri)
+            .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        i.clipData = ClipData.newRawUri("", uri)
+        if (i.resolveActivity(packageManager) == null) { f.delete(); Ui.toast(this, "Не найдено приложение камеры"); return }
+        cameraFile?.delete()
+        cameraFile = f
+        try { startSystemUiForResult(i, REQ_CAPTURE) }
+        catch (_: Exception) { f.delete(); cameraFile = null; Ui.toast(this, "Не найдено приложение камеры") }
+    }
+
+    /** Подготовка в фоне (FR-52) и вставка (FR-53). tempFile — снимок камеры, удаляется после. */
+    private fun insertPhoto(uri: Uri, tempFile: File?) {
+        val d = doc ?: run { tempFile?.delete(); return }
+        showBusy("Готовим фото…")
+        val ctx = applicationContext
+        Thread({
+            val res: Any = try { PhotoPrep.prepare(ctx, uri) } catch (e: PhotoException) { e.message ?: "Не удалось открыть изображение" }
+                catch (e: Throwable) { "Не удалось открыть изображение" }
+            tempFile?.delete()
+            bg.ui {
+                hideBusy()
+                if (doc !== d) { (res as? com.rassul.pdfreader.photo.PreparedPhoto)?.bitmap?.recycle(); return@ui }
+                when (res) {
+                    is com.rassul.pdfreader.photo.PreparedPhoto -> {
+                        if (!editMode) setEditMode(true)
+                        view.insertImage(res.image, res.bitmap)
+                        annotBar.refresh()
+                        onAnnotationsEdited()
+                    }
+                    is String -> Ui.showChoice(this, "Фото", res, listOf("OK" to {}))
+                }
+            }
+        }, "photo-prep").apply { isDaemon = true }.start()
+    }
+
+    /** После восстановления из резервной копии: сеанс сбрасывается, документ открывается заново. */
+    internal fun discardSessionAndReopen() {
+        val d = doc ?: return
+        d.markFormsSaved(d.formEdits)
+        reopen(d.uri)
     }
 
     /** Успешное сохранение: пометки уже в файле — очищаем сеанс и переоткрываем документ. */
@@ -855,6 +1029,7 @@ class ReaderActivity : Activity() {
         val paged = view.mode == ReadingMode.PAGED
         val dirty = isDirty()
         val items = listOf(
+            item("Экспорт…", Icon.EXPORT, "Поделиться PDF, страницы как картинки, сплющенный PDF") { export.showMenu() },
             item("Закладки", Icon.BOOKMARK) { showBookmarks() },
             item("Перейти на страницу", Icon.PAGE_GOTO, "стр. ${view.currentPage + 1} из ${d.pageCount}") { showGoToPage() },
             if (paged) item("Режим: Лента", Icon.SCROLL_VERTICAL, "Сейчас — Книга (листание по страницам)") { setReadingMode(ReadingMode.CONTINUOUS) }
@@ -863,7 +1038,8 @@ class ReaderActivity : Activity() {
                 if (view.nightMode) Icon.SUN else Icon.MOON,
                 if (view.nightMode) "Сейчас включён" else "Тёмные страницы, светлый текст") { toggleNightMode() },
             item("Пометки", Icon.PEN, if (editMode) "Режим пометок включён" else "Перо, маркер, ластик, заметки") { setEditMode(!editMode) },
-            item("Сохранить", Icon.SAVE, if (dirty) "Есть несохранённые изменения" else "Нет изменений") {
+            item("Резервные копии", Icon.COPY, "Вернуть файл к прежней версии") { backups.show() },
+            item("Сохранить", Icon.SAVE, if (dirty) "Есть несохранённые изменения" else "Все изменения сохранены") {
                 if (dirty) saver.start(finishAfter = false) else Ui.toast(this, "Нет несохранённых изменений")
             },
         )
@@ -894,7 +1070,7 @@ class ReaderActivity : Activity() {
             SheetItem("Изменить", icon = Icon.EDIT) { dlg?.dismiss(); editNote(note) },
             SheetItem("Удалить", icon = Icon.DELETE) {
                 dlg?.dismiss()
-                if (view.annotations.remove(note)) { view.refreshAnnotations(); onAnnotationsEdited() }
+                if (view.removeAnnotation(note)) onAnnotationsEdited()
             },
         ))
     }
@@ -902,10 +1078,7 @@ class ReaderActivity : Activity() {
     private fun editNote(note: NoteAnnotation) {
         Ui.showPrompt(this, "Изменить заметку", "Текст заметки", initial = note.text, multiline = true, okText = "Сохранить",
             validate = { if (it.isBlank()) "Введите текст заметки" else null }) { text ->
-            if (view.annotations.replace(note, note.copy(text = text.trim()))) {
-                view.refreshAnnotations()
-                onAnnotationsEdited()
-            }
+            if (view.replaceAnnotation(note, note.copy(text = text.trim()))) onAnnotationsEdited()
         }
     }
 
